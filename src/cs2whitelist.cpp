@@ -1,13 +1,12 @@
 #include <cstring>
-#include <algorithm>
 
 #include "cs2whitelist.h"
+#include "admission/admission.h"
 #include "config/config.h"
+#include "config/convars.h"
 #include "db/wl_database.h"
-#include "interfaces/cs2admin/ics2admin.h"
 #include "lang/translations.h"
 #include "steamgroup/steamgroup_manager.h"
-#include "utils/utils.h"
 #include "whitelist/whitelist_manager.h"
 
 #include "game/cvarquery.h"
@@ -18,10 +17,7 @@
 #include <engine2/ivengineserver2.h>
 #include <engine2/igameeventsystem.h>
 #include <interfaces/interfaces.h>
-#include <engine2/inetworkserverservice.h>
-#include <engine2/networkgameserverbase.h>
 #include <networksystem/inetworkmessages.h>
-#include <tier0/convar.h>
 
 CS2WhitelistPlugin g_ThisPlugin;
 PLUGIN_EXPOSE(CS2WhitelistPlugin, g_ThisPlugin);
@@ -34,17 +30,6 @@ ICvar *g_pICvar = nullptr;
 mmu::AdminAccess g_CS2Admin("whitelist");
 mmu::Players<> g_WLPlayers;
 IGameEventSystem *g_pGameEventSystem = nullptr;
-
-constexpr double kAuthWaitSeconds = 10.0;
-constexpr double kLateHoldSeconds = 15.0;
-
-void WL_LoadTranslations()
-{
-	// Phrases render in consoles and on the disconnect screen, never in chat.
-	g_WLTranslations.SetResolveColorTags(false);
-	g_WLTranslations.Load(g_SMAPI->GetBaseDir(), "cs2whitelist");
-	g_WLTranslations.SetDefaultLanguage(g_WLConfig.general.defaultLanguage);
-}
 
 CS2WhitelistPlugin::CS2WhitelistPlugin()
 	: m_OnClientConnected(&IServerGameClients::OnClientConnected, this, &CS2WhitelistPlugin::Hook_OnClientConnected, nullptr),
@@ -73,17 +58,17 @@ bool CS2WhitelistPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t ma
 
 	if (late)
 	{
-		const double now = Plat_FloatTime();
-		m_lateHoldUntil = now + kLateHoldSeconds;
 		g_WLPlayers.OnLateLoad();
 		for (int slot = 0; slot < MAXPLAYERS; slot++)
 		{
-			if (g_WLPlayers.Get(slot))
+			if (mmu::Player *p = g_WLPlayers.Get(slot))
 			{
-				m_authDeadline[slot] = now + kAuthWaitSeconds;
+				const char *name = g_pEngine->GetClientConVarValue(CPlayerSlot(slot), "name");
+				p->name = name ? name : "";
 				mmu::cvarquery::OnClientConnected(slot, false);
 			}
 		}
+		g_WLAdmission.OnLateLoad();
 	}
 
 	m_OnClientConnected.Add(g_pGameClients);
@@ -94,21 +79,24 @@ bool CS2WhitelistPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t ma
 	g_pCVar = g_pICvar;
 	META_CONVAR_REGISTER(FCVAR_RELEASE | FCVAR_GAMEDLL);
 
+	g_SteamGroupManager.SetAnswerHandler([](int slot, uint64_t xuid, GroupAnswer answer) { g_WLAdmission.OnGroupAnswer(slot, xuid, answer); });
+
 	// core.cfg names the whitelist file, so it is read before the file rather than from AllPluginsLoaded,
 	// which would leave the whitelist empty for anything querying us in between.
 	// Nothing here depends on another plugin.
-	LoadConfigAndFile();
+	LoadConfig();
+	g_WLManager.LoadFile();
 
 	MMU_LOG_INFO("Plugin loaded (v%s)%s.\n", PLUGIN_FULL_VERSION, late ? " [late]" : "");
 	return true;
 }
 
-bool CS2WhitelistPlugin::LoadConfigAndFile()
+bool CS2WhitelistPlugin::LoadConfig()
 {
-	char cfgPath[512];
-	snprintf(cfgPath, sizeof(cfgPath), "%s/cfg/cs2whitelist/core.cfg", g_SMAPI->GetBaseDir());
+	const std::string path = std::string(g_SMAPI->GetBaseDir()) + "/cfg/cs2whitelist/core.cfg";
 
-	if (WL_LoadConfig(cfgPath, g_WLConfig))
+	const bool loaded = WL_LoadConfig(path.c_str(), g_WLConfig);
+	if (loaded)
 	{
 		cv_enable.Set(g_WLConfig.general.enabled);
 		cv_immunity.Set(g_WLConfig.general.immunity);
@@ -118,21 +106,12 @@ bool CS2WhitelistPlugin::LoadConfigAndFile()
 	}
 	else
 	{
-		MMU_LOG_WARN("core.cfg not found, using ConVar defaults.\n");
+		MMU_LOG_WARN("%s could not be read, the current settings stay.\n", path.c_str());
 	}
 
 	WL_LoadTranslations();
-
-	SteamGroupManager::Config sgCfg;
-	sgCfg.enabled = g_WLConfig.steamGroups.enabled;
-	sgCfg.method = (g_WLConfig.steamGroups.mode == "api") ? SteamGroupManager::Method::API : SteamGroupManager::Method::XML;
-	sgCfg.apiKey = g_WLConfig.steamGroups.steamApiKey;
-	sgCfg.timeout = g_WLConfig.steamGroups.timeout;
-	sgCfg.groupIds = g_WLConfig.steamGroups.groupIds;
-	g_SteamGroupManager.Init(sgCfg);
-
-	// Reads cv_filename, so it follows the config.
-	return g_WLManager.LoadFile();
+	g_SteamGroupManager.Init(g_WLConfig.steamGroups);
+	return loaded;
 }
 
 bool CS2WhitelistPlugin::Unload(char *error, size_t maxlen)
@@ -147,7 +126,7 @@ bool CS2WhitelistPlugin::Unload(char *error, size_t maxlen)
 	mmu::cvarquery::Shutdown();
 
 	g_CS2Admin.Shutdown();
-	m_listeners.clear();
+	g_WLAdmission.Shutdown();
 	g_SteamGroupManager.Shutdown();
 	g_WLDatabase.Shutdown();
 
@@ -168,13 +147,18 @@ void CS2WhitelistPlugin::OnPluginLoad(PluginId id)
 		MMU_LOG_INFO("mm-cs2admin interface acquired (late load).\n");
 	}
 	g_WLDatabase.Refresh();
+	// sql_mm loaded after AllPluginsLoaded.
+	if (m_bAllPluginsLoaded && !g_WLDatabase.IsEnabled() && WLDatabase::DriverLoaded())
+	{
+		StartDatabase();
+	}
 }
 
 void CS2WhitelistPlugin::OnPluginUnload(PluginId id)
 {
 	g_WLDatabase.Refresh();
 	// Its code is already unmapped, so they are only forgotten.
-	m_listeners.erase(std::remove_if(m_listeners.begin(), m_listeners.end(), [id](const Listener &l) { return l.owner == id; }), m_listeners.end());
+	g_WLAdmission.RemoveListenersOf(id);
 	if (g_CS2Admin.Refresh() == mmu::BridgeChange::Unloaded)
 	{
 		MMU_LOG_INFO("mm-cs2admin unloaded - admin commands restricted to server console.\n");
@@ -194,8 +178,14 @@ void CS2WhitelistPlugin::AllPluginsLoaded()
 		MMU_LOG_INFO("mm-cs2admin not loaded. Admin commands restricted to server console.\n");
 	}
 
-	g_SteamGroupManager.FetchGroups();
+	g_SteamGroupManager.FetchGroups(g_WLManager.GetFileGroupIds());
 
+	m_bAllPluginsLoaded = true;
+	StartDatabase();
+}
+
+void CS2WhitelistPlugin::StartDatabase()
+{
 	if (g_WLDatabase.Init(g_WLConfig))
 	{
 		// Runs again when a retried connect gets through.
@@ -204,14 +194,7 @@ void CS2WhitelistPlugin::AllPluginsLoaded()
 			{
 				if (success)
 				{
-					g_WLManager.LoadDbEntries(
-						[](int count)
-						{
-							if (count >= 0)
-							{
-								MMU_LOG_INFO("Loaded %d entries from database.\n", count);
-							}
-						});
+					g_WLManager.LoadDbEntries();
 				}
 			});
 	}
@@ -222,6 +205,7 @@ void CS2WhitelistPlugin::OnLevelInit(char const *pMapName, char const *pMapEntit
 {
 	g_WLManager.ClearBlacklistCache();
 	g_WLManager.ClearWhitelistCache();
+	g_WLAdmission.OnLevelInit();
 
 	// Redoing the startup load here would fire a second round of group fetches,
 	// and StartXmlFetches throws away the first round's replies.
@@ -231,19 +215,12 @@ void CS2WhitelistPlugin::OnLevelInit(char const *pMapName, char const *pMapEntit
 		return;
 	}
 
-	LoadConfigAndFile();
-	g_SteamGroupManager.FetchGroups();
+	LoadConfig();
+	ReloadFile();
 
 	if (g_WLDatabase.IsConnected())
 	{
-		g_WLManager.LoadDbEntries(
-			[](int count)
-			{
-				if (count >= 0)
-				{
-					MMU_LOG_INFO("Merged %d DB entries on map load.\n", count);
-				}
-			});
+		g_WLManager.LoadDbEntries();
 	}
 }
 
@@ -275,152 +252,9 @@ KHook::Return<void> CS2WhitelistPlugin::Hook_OnClientConnected(IServerGameClient
 KHook::Return<void> CS2WhitelistPlugin::Hook_ClientPutInServer(IServerGameClients *, CPlayerSlot slot, char const *pszName,
 															   ClientPutInServerType_t type, uint64 xuid)
 {
-	int idx = slot.Get();
-	g_WLPlayers.OnClientPutInServer(idx);
-	const mmu::Player *p = g_WLPlayers.Get(idx);
-	if (!p || p->fakePlayer)
-	{
-		return {KHook::Action::Ignore};
-	}
-
-	if (p->authenticated)
-	{
-		QueueCheck(idx);
-	}
-	else
-	{
-		m_authDeadline[idx] = Plat_FloatTime() + kAuthWaitSeconds;
-	}
+	g_WLPlayers.OnClientPutInServer(slot.Get());
+	g_WLAdmission.OnClientPutInServer(slot.Get());
 	return {KHook::Action::Ignore};
-}
-
-void CS2WhitelistPlugin::QueueCheck(int idx)
-{
-	const mmu::Player *p = g_WLPlayers.Get(idx);
-	if (!p || p->fakePlayer || !p->inGame)
-	{
-		return;
-	}
-	m_authDeadline[idx] = 0.0;
-	m_pendingChecks.push_back({idx, p->steamid64, p->name});
-}
-
-void CS2WhitelistPlugin::CheckPlayer(int idx, const std::string &name)
-{
-	CPlayerSlot slot(idx);
-	const char *pszName = name.c_str();
-	const mmu::Player *p = g_WLPlayers.Get(idx);
-	if (!p)
-	{
-		return;
-	}
-
-	if (!cv_enable.Get())
-	{
-		return;
-	}
-	// The SteamID is only what the client claimed, so nothing is granted or cached on it. The IP is real.
-	if (!p->authenticated)
-	{
-		if (!g_WLManager.IsPlayerWhitelisted(idx))
-		{
-			RejectPlayer(idx, pszName, false);
-		}
-		return;
-	}
-	if (g_WLManager.IsWhitelistCached(p->steamid64))
-	{
-		return;
-	}
-
-	if (cv_immunity.Get() && g_CS2Admin.IsAdmin(idx))
-	{
-		MMU_LOG_INFO("Slot %d (%s) has admin immunity.\n", idx, pszName ? pszName : "?");
-		g_WLManager.AddToWhitelistCache(p->steamid64);
-		return;
-	}
-
-	// Ahead of the blacklist cache, which is by SteamID: an entry can be an IP the player was not on when kicked.
-	if (g_WLManager.IsPlayerWhitelisted(idx))
-	{
-		g_WLManager.AddToWhitelistCache(p->steamid64);
-		return;
-	}
-
-	if (g_WLManager.IsBlacklisted(p->steamid64))
-	{
-		WLLogKick(pszName, p->steamid64, p->ip.c_str(), true);
-		std::string msg = WL_Translate(idx, "You are not whitelisted on this server.");
-		char kickmsg[512];
-		snprintf(kickmsg, sizeof(kickmsg), "[WHITELIST] %s\n", msg.c_str());
-		if (g_pEngine)
-		{
-			g_pEngine->ClientPrintf(slot, kickmsg);
-			g_pEngine->DisconnectClient(slot, NETWORK_DISCONNECT_KICKED, msg.c_str());
-		}
-		return;
-	}
-
-	// Steam group check (may be async, returns pending=true to defer the kick)
-	bool groupDataMissing = false;
-	if (g_SteamGroupManager.IsEnabled())
-	{
-		bool pending = false;
-		bool inGroup = g_SteamGroupManager.CheckPlayer(idx, p->steamid64, name, pending);
-		if (pending)
-		{
-			return; // async check in flight; kick (or allow) will happen from the callback
-		}
-		if (inGroup)
-		{
-			g_WLManager.AddToWhitelistCache(p->steamid64);
-			return;
-		}
-		// A "not in group" answer off an incomplete member list is not one to hold against the player for the rest of the map.
-		groupDataMissing = g_SteamGroupManager.DataIncomplete();
-	}
-
-	RejectPlayer(idx, pszName, !groupDataMissing);
-}
-
-void CS2WhitelistPlugin::RejectPlayer(int idx, const char *pszName, bool cacheReject)
-{
-	const mmu::Player *p = g_WLPlayers.Get(idx);
-	if (!p)
-	{
-		return;
-	}
-
-	// A copy, a listener may remove itself from inside the call.
-	for (const Listener &l : std::vector<Listener>(m_listeners))
-	{
-		if (l.listener->OnWhitelistKickPre(idx) == WLKickResult::Block)
-		{
-			if (p->authenticated)
-			{
-				g_WLManager.AddToWhitelistCache(p->steamid64);
-			}
-			return;
-		}
-	}
-
-	std::string msg = WL_Translate(idx, "You are not whitelisted on this server.");
-
-	if (g_pEngine)
-	{
-		WLLogKick(pszName, p->steamid64, p->ip.c_str(), false);
-		if (cacheReject)
-		{
-			g_WLManager.AddToBlacklistCache(p->steamid64);
-		}
-
-		CPlayerSlot slot(idx);
-		char kickmsg[512];
-		snprintf(kickmsg, sizeof(kickmsg), "[WHITELIST] %s\n", msg.c_str());
-		g_pEngine->ClientPrintf(slot, kickmsg);
-
-		g_pEngine->DisconnectClient(slot, NETWORK_DISCONNECT_KICKED, msg.c_str());
-	}
 }
 
 KHook::Return<void> CS2WhitelistPlugin::Hook_ClientDisconnect(IServerGameClients *, CPlayerSlot slot, ENetworkDisconnectionReason reason,
@@ -429,10 +263,7 @@ KHook::Return<void> CS2WhitelistPlugin::Hook_ClientDisconnect(IServerGameClients
 	const int idx = slot.Get();
 	g_SteamGroupManager.OnPlayerDisconnect(idx);
 	g_WLPlayers.OnClientDisconnect(idx);
-	if (mmu::ValidSlot(idx))
-	{
-		m_authDeadline[idx] = 0.0;
-	}
+	g_WLAdmission.OnClientDisconnect(idx);
 	mmu::cvarquery::OnClientDisconnect(idx);
 	return {KHook::Action::Ignore};
 }
@@ -445,62 +276,13 @@ KHook::Return<void> CS2WhitelistPlugin::Hook_GameFrame(IServerGameDLL *, bool si
 
 	const double now = Plat_FloatTime();
 	g_WLDatabase.RunFrame(now);
-
-	if (!m_pendingChecks.empty())
-	{
-		// Swapped out first, a kick below re-enters the client hooks.
-		std::vector<PendingCheck> checks;
-		checks.swap(m_pendingChecks);
-		for (const PendingCheck &check : checks)
-		{
-			// The slot may have emptied or been reused since it was queued.
-			const mmu::Player *p = g_WLPlayers.Get(check.slot);
-			if (p && !p->fakePlayer && p->steamid64 == check.xuid)
-			{
-				CheckPlayer(check.slot, check.name);
-			}
-		}
-	}
-
-	if (now < m_lateHoldUntil && g_WLDatabase.StartupLoadPending())
-	{
-		return {KHook::Action::Ignore};
-	}
-
-	// After the checks: one queued here runs next frame, once mm-cs2admin has seen the same confirmation.
-	g_WLPlayers.RunFrame([this](int slot) { QueueCheck(slot); });
-	for (int slot = 0; slot < MAXPLAYERS; slot++)
-	{
-		if (m_authDeadline[slot] > 0.0 && now >= m_authDeadline[slot])
-		{
-			m_authDeadline[slot] = 0.0;
-			QueueCheck(slot);
-		}
-	}
+	g_WLAdmission.RunFrame(now);
 	return {KHook::Action::Ignore};
 }
 
 bool CS2WhitelistPlugin::IsPlayerWhitelisted(int slot) const
 {
-	const mmu::Player *p = g_WLPlayers.Get(slot);
-	if (!cv_enable.Get() || !p || p->fakePlayer)
-	{
-		return true;
-	}
-	// In CheckPlayer's order.
-	if (!p->authenticated)
-	{
-		return g_WLManager.IsPlayerWhitelisted(slot);
-	}
-	if (g_WLManager.IsWhitelistCached(p->steamid64))
-	{
-		return true;
-	}
-	if ((cv_immunity.Get() && g_CS2Admin.IsAdmin(slot)) || g_WLManager.IsPlayerWhitelisted(slot))
-	{
-		return true;
-	}
-	return !g_WLManager.IsBlacklisted(p->steamid64) && g_SteamGroupManager.IsXuidInAnyGroup(p->steamid64);
+	return g_WLAdmission.IsAllowed(slot);
 }
 
 bool CS2WhitelistPlugin::IsEntryWhitelisted(const char *entry) const
@@ -516,7 +298,7 @@ int CS2WhitelistPlugin::GetEntryCount() const
 bool CS2WhitelistPlugin::IsPlayerWhitelistCached(int slot) const
 {
 	const mmu::Player *p = g_WLPlayers.Get(slot);
-	return p && g_WLManager.IsWhitelistCached(p->steamid64);
+	return p && p->authenticated && g_WLManager.IsWhitelistCached(p->steamid64);
 }
 
 int CS2WhitelistPlugin::GetWhitelistCacheCount() const
@@ -527,7 +309,7 @@ int CS2WhitelistPlugin::GetWhitelistCacheCount() const
 bool CS2WhitelistPlugin::IsPlayerBlacklisted(int slot) const
 {
 	const mmu::Player *p = g_WLPlayers.Get(slot);
-	return p && g_WLManager.IsBlacklisted(p->steamid64);
+	return p && p->authenticated && g_WLManager.IsBlacklisted(p->steamid64);
 }
 
 int CS2WhitelistPlugin::GetBlacklistCacheCount() const
@@ -538,8 +320,7 @@ int CS2WhitelistPlugin::GetBlacklistCacheCount() const
 bool CS2WhitelistPlugin::ReloadFile()
 {
 	const bool loaded = g_WLManager.LoadFile();
-	// Even a failed load drops the file's groups.
-	g_SteamGroupManager.FetchGroups();
+	g_SteamGroupManager.FetchGroups(g_WLManager.GetFileGroupIds());
 	return loaded;
 }
 
@@ -555,14 +336,10 @@ bool CS2WhitelistPlugin::RemoveEntry(const char *entry)
 
 void CS2WhitelistPlugin::AddListener(PluginId owner, ICS2WhitelistListener *listener)
 {
-	if (listener)
-	{
-		m_listeners.push_back({owner, listener});
-	}
+	g_WLAdmission.AddListener(owner, listener);
 }
 
 void CS2WhitelistPlugin::RemoveListener(ICS2WhitelistListener *listener)
 {
-	m_listeners.erase(std::remove_if(m_listeners.begin(), m_listeners.end(), [listener](const Listener &l) { return l.listener == listener; }),
-					  m_listeners.end());
+	g_WLAdmission.RemoveListener(listener);
 }

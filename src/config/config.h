@@ -3,9 +3,9 @@
 
 #include "utils/config_blocks.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
-#include <cstdint>
 
 struct GeneralCfg : mmu::config::GeneralBlock
 {
@@ -15,10 +15,16 @@ struct GeneralCfg : mmu::config::GeneralBlock
 	int logRejects = 0; // 0=off  1=always  2=once per player per map
 };
 
+enum class SteamGroupMethod
+{
+	XML, // Pre-fetch full member list via public XML endpoint (no API key)
+	API, // Per-player check via Steam Web API (requires API key)
+};
+
 struct SteamGroupsCfg
 {
 	bool enabled = false;
-	std::string mode = "xml"; // "xml" or "api"
+	SteamGroupMethod method = SteamGroupMethod::XML;
 	std::string steamApiKey;
 	float timeout = 5.0f;
 	std::vector<uint64_t> groupIds;

@@ -11,12 +11,14 @@ for sdk_target in MMSPlugin.sdk_targets:
 
     binary.sources += [
         "src/cs2whitelist.cpp",
+        "src/admission/admission.cpp",
         "src/command/console_commands.cpp",
         "src/lang/translations.cpp",
         "src/steamgroup/steamgroup_manager.cpp",
         "src/whitelist/whitelist_manager.cpp",
         "src/utils/utils.cpp",
         "src/config/config.cpp",
+        "src/config/convars.cpp",
         "src/db/wl_database.cpp",
         "mm-utils/utils/chat_colors.cpp",
         "mm-utils/game/cvarquery.cpp",

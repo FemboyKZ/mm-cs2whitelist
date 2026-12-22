@@ -1,18 +1,52 @@
 #include "config.h"
 
-#include <fstream>
-#include <string>
 #include <algorithm>
-#include <cstdlib>
-#include <cstdint>
-#include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "utils/str.h"
 #include "utils/kv_parser.h"
 #include "utils/log.h"
+#include "utils/utils.h"
 
 WLConfig g_WLConfig;
+
+static void ApplySteamGroupsKey(SteamGroupsCfg &groups, const std::string &key, const std::string &value, bool &known)
+{
+	if (key == "enabled")
+	{
+		mmu::config::ApplyBoolValue(key, value, groups.enabled);
+	}
+	else if (key == "mode" || key == "method")
+	{
+		const std::string mode = str::ToLower(str::Trim(value));
+		groups.method = mode == "api" ? SteamGroupMethod::API : SteamGroupMethod::XML;
+		if (mode != "api" && mode != "xml")
+		{
+			MMU_LOG_WARN("Unknown Steam group mode '%s' (expected xml or api), using xml.\n", value.c_str());
+		}
+	}
+	else if (key == "steamapikey" || key == "apikey")
+	{
+		groups.steamApiKey = str::Trim(value);
+	}
+	else if (key == "timeout")
+	{
+		double seconds = 0.0;
+		if (mmu::ParseNumber(str::Trim(value), seconds) && seconds > 0.0)
+		{
+			groups.timeout = static_cast<float>(seconds);
+		}
+		else
+		{
+			MMU_LOG_WARN("Steam group timeout '%s' isn't a number above 0.\n", value.c_str());
+		}
+	}
+	else
+	{
+		known = false;
+	}
+}
 
 static void OnKV(const std::string &section, const std::string &key, const std::string &value, void *userdata)
 {
@@ -26,11 +60,11 @@ static void OnKV(const std::string &section, const std::string &key, const std::
 	{
 		if (k == "enabled" || k == "enable")
 		{
-			cfg->general.enabled = (value != "0");
+			mmu::config::ApplyBoolValue(key, value, cfg->general.enabled);
 		}
 		else if (k == "immunity")
 		{
-			cfg->general.immunity = (value != "0");
+			mmu::config::ApplyBoolValue(key, value, cfg->general.immunity);
 		}
 		else if (k == "filename")
 		{
@@ -38,7 +72,8 @@ static void OnKV(const std::string &section, const std::string &key, const std::
 		}
 		else if (k == "logrejects" || k == "log")
 		{
-			cfg->general.logRejects = std::atoi(value.c_str());
+			mmu::config::ApplyIntValue(key, value, cfg->general.logRejects);
+			cfg->general.logRejects = std::clamp(cfg->general.logRejects, 0, 2);
 		}
 		else if (mmu::config::ApplyLogKey(cfg->log, k, value))
 		{
@@ -51,50 +86,18 @@ static void OnKV(const std::string &section, const std::string &key, const std::
 	}
 	else if (sec == "steamgroups")
 	{
-		if (k == "enabled")
-		{
-			cfg->steamGroups.enabled = (value != "0");
-		}
-		else if (k == "mode" || k == "method")
-		{
-			cfg->steamGroups.mode = str::ToLower(value);
-		}
-		else if (k == "steamapikey" || k == "apikey")
-		{
-			cfg->steamGroups.steamApiKey = value;
-		}
-		else if (k == "timeout")
-		{
-			cfg->steamGroups.timeout = static_cast<float>(std::atof(value.c_str()));
-		}
-		else
-		{
-			known = false;
-		}
+		ApplySteamGroupsKey(cfg->steamGroups, k, value, known);
 	}
 	else if (sec == "groups")
 	{
-		bool allDigits = !value.empty();
-		for (char c : value)
+		const uint64_t groupId = ParseGroupId(str::Trim(value));
+		if (groupId != 0)
 		{
-			if (c < '0' || c > '9')
-			{
-				allDigits = false;
-				break;
-			}
+			cfg->steamGroups.groupIds.push_back(groupId);
 		}
-		if (allDigits)
+		else
 		{
-			uint64_t gid = std::strtoull(value.c_str(), nullptr, 10);
-			// Short 32-bit clan ID, promoted to a full group ID64 like the whitelist file and the Steam API response are.
-			if (gid != 0 && (gid >> 32) == 0)
-			{
-				gid = 0x0170000000000000ULL | gid;
-			}
-			if (gid != 0)
-			{
-				cfg->steamGroups.groupIds.push_back(gid);
-			}
+			MMU_LOG_WARN("'%s' isn't a Steam group ID, skipped.\n", value.c_str());
 		}
 	}
 	else if (sec == "database")

@@ -1,98 +1,41 @@
 #include "whitelist_manager.h"
-#include "utils/log.h"
-#include "utils/str.h"
-#include "steamgroup/steamgroup_manager.h"
-#include "utils/utils.h"
+#include "common.h"
+#include "config/convars.h"
 #include "db/wl_database.h"
+#include "steamgroup/steamgroup_manager.h"
+#include "utils/log.h"
+#include "utils/steamid.h"
+#include "utils/str.h"
+#include "utils/utils.h"
 
 #include <algorithm>
-#include <engine2/isource2server.h>
-#include <engine2/ivengineserver2.h>
+#include <filesystem>
 #include <fstream>
-#include <cctype>
-#include <cstring>
-#include <stdexcept>
-
-CConVar<bool> cv_enable("mm_whitelist_enabled", FCVAR_RELEASE | FCVAR_GAMEDLL, "Enable the server whitelist (1) or disable it (0).", true);
-
-CConVar<bool> cv_immunity("mm_whitelist_immunity", FCVAR_RELEASE | FCVAR_GAMEDLL,
-						  "Skip the whitelist check for players with any cs2admin flag "
-						  "(requires mm-cs2admin).",
-						  true);
-
-CConVar<CUtlString> cv_filename("mm_whitelist_filename", FCVAR_RELEASE | FCVAR_GAMEDLL,
-								"Whitelist file name, relative to <game>/cfg/cs2whitelist/. "
-								"Path separators are stripped to prevent directory traversal.",
-								"whitelist.txt");
-
-CConVar<int> cv_log("mm_whitelist_log_rejects", FCVAR_RELEASE | FCVAR_GAMEDLL,
-					"Log failed join attempts to the plugin's log. "
-					"0=off  1=always  2=once per player per map.",
-					0, true, 0, true, 2);
 
 WLManager g_WLManager;
 
-std::string GetWhitelistFilePath()
-{
-	const char *raw = cv_filename.Get().Get();
-	const char *basename = raw;
-	for (const char *p = raw; *p; ++p)
-	{
-		if (*p == '/' || *p == '\\')
-		{
-			basename = p + 1;
-		}
-	}
+static constexpr int kListPageSize = 50;
 
-	char path[512];
-	snprintf(path, sizeof(path), "%s/cfg/cs2whitelist/%s", g_SMAPI->GetBaseDir(), basename);
-	return path;
+static const char *const kNotSaved = "The whitelist file could not be written.";
+static const char *const kDbOffline = "The database is offline. This is written once it is back, and lost if the server restarts before that.";
+
+static std::string GetWhitelistFilePath()
+{
+	std::string name = cv_filename.Get().Get();
+	name = name.substr(name.find_last_of("/\\") + 1);
+	if (name.empty() || name == "." || name == "..")
+	{
+		name = "whitelist.txt";
+	}
+	return std::string(g_SMAPI->GetBaseDir()) + "/cfg/cs2whitelist/" + name;
 }
 
 // A line naming a Steam group, written either as GROUP:<id> or as a bare all-digit ID.
-// Short 32-bit clan IDs are promoted to full group ID64s.
-// Returns 0 for anything else. User SteamID64s always start with 76561197, so there is no ambiguity.
+// Returns 0 for anything else.
 static uint64_t ParseGroupEntry(const std::string &line)
 {
-	const char *numStart = line.c_str();
-	if (line.size() >= 6)
-	{
-		char upper[7] = {};
-		for (int i = 0; i < 6; ++i)
-		{
-			upper[i] = static_cast<char>(line[i] >= 'a' && line[i] <= 'z' ? line[i] - 32 : line[i]);
-		}
-		if (std::memcmp(upper, "GROUP:", 6) == 0)
-		{
-			numStart = line.c_str() + 6;
-			numStart += std::strspn(numStart, " \t");
-		}
-	}
-
-	if (*numStart == '\0')
-	{
-		return 0;
-	}
-	for (const char *p = numStart; *p; ++p)
-	{
-		if (*p < '0' || *p > '9')
-		{
-			return 0;
-		}
-	}
-
-	uint64_t id = std::strtoull(numStart, nullptr, 10);
-	if (id == 0)
-	{
-		return 0;
-	}
-	if ((id >> 32) == 0)
-	{
-		id = 0x0170000000000000ULL | id;
-	}
-
-	// k_EAccountTypeClan
-	return ((id >> 52) & 0xF) == 7 ? id : 0;
+	const bool prefixed = str::ToLower(line.substr(0, 6)) == "group:";
+	return ParseGroupId(prefixed ? str::Trim(line.substr(6)) : line);
 }
 
 enum class LineKind
@@ -121,11 +64,20 @@ static LineKind ParseLine(const std::string &line, uint64_t &groupId, std::strin
 	return entry.empty() ? LineKind::Invalid : LineKind::Entry;
 }
 
-// Appended, so the lines already there keep their comments and order.
-static bool AppendLine(const std::string &text)
+static bool CloseWritten(std::ofstream &file, const std::string &path)
 {
-	const std::string path = GetWhitelistFilePath();
+	file.close();
+	if (file.fail())
+	{
+		MMU_LOG_WARN("Could not write whitelist file: %s\n", path.c_str());
+		return false;
+	}
+	return true;
+}
 
+// Appended, so the lines already there keep their comments and order.
+static bool AppendLine(const std::string &path, const std::string &text)
+{
 	// A last line without a newline would run into this one.
 	bool endsInNewline = true;
 	{
@@ -138,20 +90,13 @@ static bool AppendLine(const std::string &text)
 	}
 
 	std::ofstream file(path, std::ios::app);
-	if (!file.is_open())
-	{
-		MMU_LOG_WARN("Could not write whitelist file: %s\n", path.c_str());
-		return false;
-	}
 	file << (endsInNewline ? "" : "\n") << text << "\n";
-	return true;
+	return CloseWritten(file, path);
 }
 
 // Drops the lines holding `groupId`, or `entry` when it is 0.
-static bool RemoveLines(uint64_t groupId, const std::string &entry)
+static bool RemoveLines(const std::string &path, uint64_t groupId, const std::string &entry)
 {
-	const std::string path = GetWhitelistFilePath();
-
 	// Binary, so a line keeps the ending it has.
 	std::ifstream in(path, std::ios::binary);
 	if (!in.is_open())
@@ -172,46 +117,46 @@ static bool RemoveLines(uint64_t groupId, const std::string &entry)
 			kept += line + "\n";
 		}
 	}
+	// Half read, writing it back would lose the rest.
+	if (in.bad())
+	{
+		return false;
+	}
 	in.close();
 
 	// In place: a rename over it would swap a symlinked file for a copy, and fails on one mounted into a container.
 	std::ofstream out(path, std::ios::binary | std::ios::trunc);
 	out << kept;
-	out.close();
-	if (out.fail())
-	{
-		MMU_LOG_WARN("Could not write whitelist file: %s\n", path.c_str());
-		return false;
-	}
-	return true;
+	return CloseWritten(out, path);
 }
 
 bool WLManager::LoadFile()
 {
-	m_whitelist.clear();
-	m_fileEntries.clear();
-	m_blacklistCache.clear();
-	m_whitelistCache.clear();
-	m_fileGroupIds.clear();
+	ClearBlacklistCache();
+	ClearWhitelistCache();
 
-	// Survives a file reload, the database is a separate source.
-	m_whitelist.insert(m_dbEntries.begin(), m_dbEntries.end());
-
-	std::string path = GetWhitelistFilePath();
-	std::ifstream file(path);
-	if (!file.is_open())
+	const std::string path = GetWhitelistFilePath();
+	if (path != m_path)
 	{
-		MMU_LOG_WARN("Could not open whitelist file: %s\n"
-					 "[WHITELIST] Create the file with one SteamID or IP per line.\n",
-					 path.c_str());
-		return false;
+		m_path = path;
+		m_fileEntries.clear();
+		m_fileGroupIds.clear();
+		MergeEntries();
 	}
 
-	int count = 0;
-	int groupCount = 0;
+	// Linux opens a directory too.
+	std::error_code ec;
+	std::ifstream file;
+	if (std::filesystem::is_regular_file(path, ec))
+	{
+		file.open(path);
+	}
+
+	std::unordered_set<std::string> entries;
+	std::vector<uint64_t> groupIds;
 	int lineNumber = 0;
 	std::string line;
-	while (std::getline(file, line))
+	while (file.is_open() && std::getline(file, line))
 	{
 		lineNumber++;
 		uint64_t groupId = 0;
@@ -219,13 +164,13 @@ bool WLManager::LoadFile()
 		switch (ParseLine(line, groupId, entry))
 		{
 			case LineKind::Group:
-				m_fileGroupIds.push_back(groupId);
-				++groupCount;
+				if (std::find(groupIds.begin(), groupIds.end(), groupId) == groupIds.end())
+				{
+					groupIds.push_back(groupId);
+				}
 				break;
 			case LineKind::Entry:
-				m_whitelist.insert(entry);
-				m_fileEntries.insert(entry);
-				++count;
+				entries.insert(entry);
 				break;
 			case LineKind::Invalid:
 				MMU_LOG_WARN("Line %d of %s is not a SteamID, an IPv4 address or a group, skipped.\n", lineNumber, path.c_str());
@@ -234,19 +179,25 @@ bool WLManager::LoadFile()
 				break;
 		}
 	}
+	if (!file.is_open() || file.bad())
+	{
+		MMU_LOG_WARN("Could not read whitelist file: %s (one SteamID, IP or Steam group per line). %d entries stay from its last load.\n",
+					 path.c_str(), GetFileEntryCount());
+		return false;
+	}
 
-	if (groupCount > 0)
-	{
-		MMU_LOG_INFO("Loaded %d entries + %d GROUP entries from %s.\n", count, groupCount, path.c_str());
-	}
-	else
-	{
-		MMU_LOG_INFO("Loaded %d entries from %s.\n", count, path.c_str());
-	}
+	m_fileEntries = std::move(entries);
+	m_fileGroupIds = std::move(groupIds);
+	MergeEntries();
+	MMU_LOG_INFO("Loaded %d entries and %d Steam groups from %s.\n", GetFileEntryCount(), static_cast<int>(m_fileGroupIds.size()), path.c_str());
 	return true;
 }
 
-static const char *const kNotSaved = "The whitelist file could not be written.";
+void WLManager::MergeEntries()
+{
+	m_whitelist = m_fileEntries;
+	m_whitelist.insert(m_dbEntries.begin(), m_dbEntries.end());
+}
 
 bool WLManager::AddEntry(const char *entry, const char **problem)
 {
@@ -261,7 +212,7 @@ bool WLManager::AddEntry(const char *entry, const char **problem)
 			return false;
 		}
 		m_fileGroupIds.push_back(groupId);
-		const bool saved = AppendLine("GROUP:" + std::to_string(groupId));
+		const bool saved = AppendLine(m_path, "GROUP:" + std::to_string(groupId));
 		if (problem && !saved)
 		{
 			*problem = kNotSaved;
@@ -270,7 +221,7 @@ bool WLManager::AddEntry(const char *entry, const char **problem)
 		{
 			*problem = "Steam groups are disabled in core.cfg, so this group lets nobody in.";
 		}
-		g_SteamGroupManager.FetchGroups();
+		g_SteamGroupManager.FetchGroups(m_fileGroupIds);
 		ClearBlacklistCache();
 		return true;
 	}
@@ -280,16 +231,26 @@ bool WLManager::AddEntry(const char *entry, const char **problem)
 	{
 		return false;
 	}
+	if (g_WLDatabase.IsEnabled())
+	{
+		// Not in the file too, a removal on another server would not reach it there.
+		m_dbRemovals.erase(normalized);
+		m_dbEntries.insert(normalized);
+		m_dbAdds.insert(normalized);
+		if (g_WLDatabase.IsConnected())
+		{
+			SendDbAdd(normalized);
+		}
+		else if (problem)
+		{
+			*problem = kDbOffline;
+		}
+		return true;
+	}
 	m_fileEntries.insert(normalized);
-	if (!AppendLine(normalized) && problem)
+	if (!AppendLine(m_path, normalized) && problem)
 	{
 		*problem = kNotSaved;
-	}
-	m_dbRemovals.erase(normalized);
-	if (g_WLDatabase.IsConnected())
-	{
-		g_WLDatabase.AddEntry(normalized);
-		m_dbEntries.insert(normalized);
 	}
 	return true;
 }
@@ -301,17 +262,17 @@ bool WLManager::RemoveEntry(const char *entry, const char **problem)
 	uint64_t groupId = ParseGroupEntry(text);
 	if (groupId != 0)
 	{
-		auto removed = std::remove(m_fileGroupIds.begin(), m_fileGroupIds.end(), groupId);
+		auto removed = std::find(m_fileGroupIds.begin(), m_fileGroupIds.end(), groupId);
 		if (removed == m_fileGroupIds.end())
 		{
 			return false;
 		}
-		m_fileGroupIds.erase(removed, m_fileGroupIds.end());
-		if (!RemoveLines(groupId, "") && problem)
+		m_fileGroupIds.erase(removed);
+		if (!RemoveLines(m_path, groupId, "") && problem)
 		{
 			*problem = kNotSaved;
 		}
-		g_SteamGroupManager.FetchGroups();
+		g_SteamGroupManager.FetchGroups(m_fileGroupIds);
 		// Otherwise members let in by that group stay let in until the map changes.
 		ClearWhitelistCache();
 		return true;
@@ -322,12 +283,10 @@ bool WLManager::RemoveEntry(const char *entry, const char **problem)
 	{
 		return false;
 	}
-	if (m_fileEntries.erase(normalized) > 0 && !RemoveLines(0, normalized) && problem)
-	{
-		*problem = kNotSaved;
-	}
+	const bool saved = m_fileEntries.erase(normalized) == 0 || RemoveLines(m_path, 0, normalized);
 	// Or LoadFile would bring it back from the last database load.
 	m_dbEntries.erase(normalized);
+	m_dbAdds.erase(normalized);
 	// Its rows are deleted by a load, which sees how they are written. With no connection, by the next one.
 	if (g_WLDatabase.IsEnabled())
 	{
@@ -335,11 +294,33 @@ bool WLManager::RemoveEntry(const char *entry, const char **problem)
 	}
 	if (g_WLDatabase.IsConnected())
 	{
-		LoadDbEntries(nullptr);
+		LoadDbEntries();
+	}
+	else if (g_WLDatabase.IsEnabled() && problem)
+	{
+		*problem = kDbOffline;
+	}
+	if (!saved && problem)
+	{
+		*problem = kNotSaved;
 	}
 	// Otherwise a removed player stays let in by the whitelist cache until the map changes.
 	ClearWhitelistCache();
 	return true;
+}
+
+void WLManager::SendDbAdd(const std::string &entry)
+{
+	g_WLDatabase.AddEntry(entry,
+						  [this, entry](bool ok)
+						  {
+							  if (ok)
+							  {
+								  m_dbAdds.erase(entry);
+								  return;
+							  }
+							  MMU_LOG_WARN("%s could not be written to the database, tried again at its next load.\n", entry.c_str());
+						  });
 }
 
 void WLManager::LoadDbEntries(std::function<void(int count)> done)
@@ -350,6 +331,7 @@ void WLManager::LoadDbEntries(std::function<void(int count)> done)
 			if (ok)
 			{
 				SetDbEntries(rows);
+				MMU_LOG_INFO("Loaded %d entries from the database.\n", static_cast<int>(m_dbEntries.size()));
 			}
 			else
 			{
@@ -364,30 +346,60 @@ void WLManager::LoadDbEntries(std::function<void(int count)> done)
 
 void WLManager::SetDbEntries(const std::unordered_set<std::string> &rows)
 {
+	const std::unordered_set<std::string> before = std::move(m_whitelist);
 	m_dbEntries.clear();
+	int invalid = 0;
 	std::unordered_set<std::string> stillThere;
 	for (const std::string &row : rows)
 	{
 		std::string normalized = NormalizeEntry(row.c_str());
-		if (m_dbRemovals.count(normalized))
+		if (normalized.empty())
 		{
-			g_WLDatabase.RemoveEntry(row);
+			invalid++;
+		}
+		else if (m_dbRemovals.count(normalized))
+		{
+			// Kept only until the delete is confirmed, another server may add the row again.
+			g_WLDatabase.RemoveEntry(row,
+									 [this, normalized](bool ok)
+									 {
+										 if (ok)
+										 {
+											 m_dbRemovals.erase(normalized);
+											 return;
+										 }
+										 MMU_LOG_WARN("%s could not be deleted from the database, tried again at its next load.\n",
+													  normalized.c_str());
+									 });
 			stillThere.insert(std::move(normalized));
 		}
-		else if (!normalized.empty())
+		else
 		{
 			m_dbEntries.insert(std::move(normalized));
 		}
 	}
-	// Kept until a load comes back without the row, one sent before the delete still has it.
 	m_dbRemovals = std::move(stillThere);
+	if (invalid > 0)
+	{
+		MMU_LOG_WARN("%d rows of the database are not a SteamID or an IPv4 address, skipped.\n", invalid);
+	}
+
+	for (const std::string &entry : m_dbAdds)
+	{
+		if (m_dbEntries.insert(entry).second)
+		{
+			SendDbAdd(entry);
+		}
+	}
 
 	// Rebuilt rather than added to, a row deleted from the database has to stop granting access.
-	m_whitelist = m_fileEntries;
-	m_whitelist.insert(m_dbEntries.begin(), m_dbEntries.end());
+	MergeEntries();
 
 	// A player let in by a row that is gone now is still in the whitelist cache.
-	ClearWhitelistCache();
+	if (std::any_of(before.begin(), before.end(), [this](const std::string &entry) { return !m_whitelist.count(entry); }))
+	{
+		ClearWhitelistCache();
+	}
 }
 
 bool WLManager::IsPlayerWhitelisted(int slot) const
@@ -409,24 +421,30 @@ bool WLManager::IsPlayerWhitelisted(int slot) const
 
 bool WLManager::IsEntryWhitelisted(const char *entry) const
 {
-	std::string normalized = NormalizeEntry(entry);
-	if (normalized.empty())
+	const uint64_t groupId = ParseGroupEntry(str::Trim(entry ? entry : ""));
+	if (groupId != 0)
 	{
-		return false;
+		return std::find(m_fileGroupIds.begin(), m_fileGroupIds.end(), groupId) != m_fileGroupIds.end();
 	}
-	return m_whitelist.count(normalized) > 0;
+	return m_whitelist.count(NormalizeEntry(entry)) > 0;
 }
 
-void WLManager::PrintList(int slot) const
+void WLManager::PrintList(int slot, int page) const
 {
-	ReplyToSlotT(slot, "%d entries:", static_cast<int>(m_whitelist.size()));
-	for (const auto &e : m_whitelist)
-	{
-		ReplyToSlot(slot, "  %s\n", e.c_str());
-	}
+	std::vector<std::string> lines(m_whitelist.begin(), m_whitelist.end());
 	for (uint64_t groupId : m_fileGroupIds)
 	{
-		ReplyToSlot(slot, "  GROUP:%llu\n", static_cast<unsigned long long>(groupId));
+		lines.push_back("GROUP:" + std::to_string(groupId));
+	}
+	std::sort(lines.begin(), lines.end());
+
+	const int count = static_cast<int>(lines.size());
+	const int pages = std::max(1, (count + kListPageSize - 1) / kListPageSize);
+	page = std::clamp(page, 1, pages);
+	ReplyToSlotT(slot, "%d entries, page %d of %d:", count, page, pages);
+	for (int i = (page - 1) * kListPageSize; i < std::min(count, page * kListPageSize); i++)
+	{
+		ReplyToSlot(slot, "  %s\n", lines[i].c_str());
 	}
 }
 
@@ -464,22 +482,4 @@ void WLManager::AddToWhitelistCache(uint64_t xuid)
 void WLManager::ClearWhitelistCache()
 {
 	m_whitelistCache.clear();
-}
-
-void WLLogKick(const char *name, uint64_t xuid, const char *ip, bool alreadyCached)
-{
-	int logMode = cv_log.Get();
-	if (logMode == 0)
-	{
-		return;
-	}
-	// mode 2: only log first time (alreadyCached == false means first rejection)
-	if (logMode == 2 && alreadyCached)
-	{
-		return;
-	}
-
-	std::string authid = xuid ? SteamID64ToAuthId(xuid) : "unknown";
-
-	MMU_LOG_INFO("Kick: \"%s\" xuid=%llu authid=%s ip=%s\n", name ? name : "?", static_cast<unsigned long long>(xuid), authid.c_str(), ip ? ip : "?");
 }

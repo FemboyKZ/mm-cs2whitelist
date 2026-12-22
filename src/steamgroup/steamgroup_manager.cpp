@@ -1,15 +1,14 @@
 #include "steamgroup_manager.h"
 #include "utils/http_client.h"
+#include "utils/json_doc.h"
 #include "utils/log.h"
-
-#include "common.h"
-#include "cs2whitelist.h"
-#include "whitelist/whitelist_manager.h"
+#include "utils/utils.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <iterator>
+#include <utility>
 
 SteamGroupManager g_SteamGroupManager;
 
@@ -41,94 +40,87 @@ static int ExtractIntTag(const std::string &body, const char *open, const char *
 	return static_cast<int>(val);
 }
 
-void SteamGroupManager::Init(const Config &cfg)
+void SteamGroupManager::Init(const SteamGroupsCfg &cfg)
 {
 	m_cfg = cfg;
 
-	if (m_cfg.enabled)
+	if (!m_cfg.enabled)
 	{
-		MMU_LOG_INFO("SteamGroup: initialized (method=%s).\n", m_cfg.method == Method::API ? "api" : "xml");
+		return;
+	}
+	MMU_LOG_INFO("SteamGroup: initialized (method=%s).\n", m_cfg.method == SteamGroupMethod::API ? "api" : "xml");
+	if (m_cfg.method == SteamGroupMethod::API && m_cfg.steamApiKey.empty())
+	{
+		MMU_LOG_WARN("SteamGroup: Mode is \"api\" but SteamApiKey is empty, group members are not let in.\n");
 	}
 }
 
 void SteamGroupManager::Shutdown()
 {
-	// Drop any late HTTP continuations from this cycle.
-	m_generation++;
-	m_xmlInFlight = 0;
-
+	CancelXmlFetches();
 	m_pendingXml.clear();
 	m_pendingApi.clear();
 	m_memberSets.clear();
-	m_fetching.clear();
 	m_apiMembers.clear();
-	m_fetchedGroups.clear();
-	m_expectedCounts.clear();
-	m_fetchFailed = false;
+	m_effectiveGroupIds.clear();
+	m_onAnswer = nullptr;
 }
 
-void SteamGroupManager::FetchGroups()
+void SteamGroupManager::FetchGroups(const std::vector<uint64_t> &fileGroupIds)
 {
-	if (!m_cfg.enabled)
+	std::vector<uint64_t> groupIds;
+	std::unordered_set<uint64_t> seen;
+	if (m_cfg.enabled)
 	{
-		return;
-	}
-
-	{
-		const std::vector<uint64_t> before = m_effectiveGroupIds;
-		std::unordered_set<uint64_t> seen;
-		m_effectiveGroupIds.clear();
-		for (uint64_t gid : m_cfg.groupIds)
+		for (const std::vector<uint64_t> *source : {&std::as_const(m_cfg.groupIds), &fileGroupIds})
 		{
-			if (seen.insert(gid).second)
+			for (uint64_t gid : *source)
 			{
-				m_effectiveGroupIds.push_back(gid);
+				if (seen.insert(gid).second)
+				{
+					groupIds.push_back(gid);
+				}
 			}
-		}
-		for (uint64_t gid : g_WLManager.GetFileGroupIds())
-		{
-			if (seen.insert(gid).second)
-			{
-				m_effectiveGroupIds.push_back(gid);
-			}
-		}
-
-		// A group no longer asked for loses its list.
-		for (auto it = m_memberSets.begin(); it != m_memberSets.end();)
-		{
-			it = seen.count(it->first) ? std::next(it) : m_memberSets.erase(it);
-		}
-		// Which group a remembered yes was for is not kept, so any change drops them all.
-		if (m_effectiveGroupIds != before)
-		{
-			m_apiMembers.clear();
 		}
 	}
 
+	const bool xml = m_cfg.method == SteamGroupMethod::XML;
+	// Which group a remembered yes was for is not kept, so any change drops them all.
+	if (xml || groupIds != m_effectiveGroupIds)
+	{
+		m_apiMembers.clear();
+	}
+	m_effectiveGroupIds = std::move(groupIds);
+
+	// A group no longer asked for loses its list.
+	std::erase_if(m_memberSets, [&](const auto &group) { return !xml || !seen.count(group.first); });
+
+	CancelXmlFetches();
 	if (m_effectiveGroupIds.empty())
 	{
 		return;
 	}
-
-	if (m_cfg.method != Method::XML)
+	if (!xml)
 	{
 		MMU_LOG_INFO("SteamGroup: effective group IDs loaded (%d), method=api.\n", (int)m_effectiveGroupIds.size());
 		return;
 	}
-
 	StartXmlFetches();
 }
 
-void SteamGroupManager::StartXmlFetches()
+void SteamGroupManager::CancelXmlFetches()
 {
-	// Invalidate any fetch cycle still in flight before clearing its state.
 	m_generation++;
 	m_xmlInFlight = 0;
-
 	m_fetching.clear();
 	m_fetchedGroups.clear();
 	m_expectedCounts.clear();
 	m_fetchFailed = false;
+}
+
+void SteamGroupManager::StartXmlFetches()
+{
+	CancelXmlFetches();
 	m_lastFetchStart = std::chrono::steady_clock::now();
 
 	for (uint64_t gid : m_effectiveGroupIds)
@@ -168,106 +160,60 @@ void SteamGroupManager::StartXmlFetch(uint64_t groupId, int page)
 	MMU_LOG_INFO("SteamGroup: fetching group %llu page %d...\n", (unsigned long long)groupId, page);
 }
 
-bool SteamGroupManager::StartApiFetch(int slot, uint64_t xuid, const std::string &name)
+void SteamGroupManager::StartApiFetch(int slot, uint64_t xuid)
 {
-	if (m_cfg.apiKey.empty())
-	{
-		MMU_LOG_INFO("SteamGroup: StartApiFetch skipped (no API key).\n");
-		return false;
-	}
+	const std::string url =
+		"https://api.steampowered.com/ISteamUser/GetUserGroupList/v1/?key=" + m_cfg.steamApiKey + "&steamid=" + std::to_string(xuid);
 
-	char url[600];
-	snprintf(url, sizeof(url), "https://api.steampowered.com/ISteamUser/GetUserGroupList/v1/?key=%s&steamid=%llu", m_cfg.apiKey.c_str(),
-			 (unsigned long long)xuid);
+	m_pendingApi[slot] = {xuid, std::chrono::steady_clock::now()};
 
-	PendingPlayer pp;
-	pp.xuid = xuid;
-	pp.name = name;
-	pp.startTime = std::chrono::steady_clock::now();
-	m_pendingApi[slot] = pp;
-
-	const uint32_t gen = m_generation;
-	mmu::http::Get(url,
-				   [this, gen, slot, xuid](bool ok, std::string body)
-				   {
-					   mmu::http::QueueMainThread(
-						   [this, gen, slot, xuid, ok, body = std::move(body)]()
-						   {
-							   if (gen != m_generation)
-							   {
-								   return;
-							   }
-							   OnApiResponse(slot, xuid, ok, body);
-						   });
-				   });
+	mmu::http::Get(url, [this, slot, xuid](bool ok, std::string body)
+				   { mmu::http::QueueMainThread([this, slot, xuid, ok, body = std::move(body)]() { OnApiResponse(slot, xuid, ok, body); }); });
 
 	MMU_LOG_INFO("SteamGroup: API check started for slot=%d xuid=%llu\n", slot, (unsigned long long)xuid);
-	return true;
 }
 
-bool SteamGroupManager::CheckPlayer(int slot, uint64_t xuid, const std::string &name, bool &pending)
+GroupAnswer SteamGroupManager::CheckPlayer(int slot, uint64_t xuid)
 {
-	pending = false;
-
-	if (!m_cfg.enabled)
-	{
-		MMU_LOG_WARN("SteamGroup: CheckPlayer slot=%d - disabled.\n", slot);
-		return false;
-	}
 	if (m_effectiveGroupIds.empty())
 	{
-		MMU_LOG_INFO("SteamGroup: CheckPlayer slot=%d - no group IDs configured.\n", slot);
-		return false;
+		return GroupAnswer::NotMember;
 	}
 
-	if (m_cfg.method == Method::XML)
+	if (m_cfg.method == SteamGroupMethod::API)
 	{
-		// Nothing else retries a failed cycle, so a joining player drives it, at most once per cooldown.
-		const bool retryFailed =
-			m_fetchFailed && m_xmlInFlight == 0
-			&& std::chrono::duration<float>(std::chrono::steady_clock::now() - m_lastFetchStart) >= std::chrono::duration<float>(kRefetchCooldown);
-
-		if (!AllGroupsFetched() || retryFailed)
+		if (m_cfg.steamApiKey.empty())
 		{
-			if (m_xmlInFlight == 0)
-			{
-				MMU_LOG_INFO("SteamGroup: slot=%d triggered deferred XML fetch.\n", slot);
-				StartXmlFetches();
-			}
-
-			PendingPlayer pp;
-			pp.xuid = xuid;
-			pp.name = name;
-			pp.startTime = std::chrono::steady_clock::now();
-			m_pendingXml[slot] = pp;
-			pending = true;
-			return false;
+			return GroupAnswer::Unknown;
 		}
-		return IsXuidInAnyGroup(xuid);
+		if (!m_pendingApi.count(slot))
+		{
+			StartApiFetch(slot, xuid);
+		}
+		return GroupAnswer::Pending;
 	}
-	else
+
+	// Nothing else retries a failed cycle, so a joining player drives it, at most once per cooldown.
+	const bool retryFailed =
+		m_fetchFailed && m_xmlInFlight == 0
+		&& std::chrono::duration<float>(std::chrono::steady_clock::now() - m_lastFetchStart) >= std::chrono::duration<float>(kRefetchCooldown);
+
+	if (AllGroupsFetched() && !retryFailed)
 	{
-		if (m_pendingApi.count(slot))
-		{
-			pending = true;
-			return false;
-		}
-		if (!StartApiFetch(slot, xuid, name))
-		{
-			MMU_LOG_WARN("SteamGroup: StartApiFetch failed for slot=%d xuid=%llu\n", slot, (unsigned long long)xuid);
-			return false; // fail open to kick rather than hang
-		}
-		pending = true;
-		return false;
+		return XmlAnswer(xuid);
 	}
+	if (m_xmlInFlight == 0)
+	{
+		MMU_LOG_INFO("SteamGroup: slot=%d triggered deferred XML fetch.\n", slot);
+		StartXmlFetches();
+	}
+	m_pendingXml[slot] = {xuid, std::chrono::steady_clock::now()};
+	return GroupAnswer::Pending;
 }
 
 void SteamGroupManager::OnXmlResponse(uint64_t groupId, int page, bool ok, const std::string &body)
 {
-	if (m_xmlInFlight > 0)
-	{
-		m_xmlInFlight--;
-	}
+	m_xmlInFlight--;
 
 	if (ok && !body.empty() && body.size() < kMaxBodySize)
 	{
@@ -276,14 +222,7 @@ void SteamGroupManager::OnXmlResponse(uint64_t groupId, int page, bool ok, const
 	}
 
 	MMU_LOG_WARN("SteamGroup: XML fetch failed for group %llu p%d\n", (unsigned long long)groupId, page);
-	// Marked done so pending players aren't stuck forever, but flagged so the next joiner can retry the cycle.
-	m_fetchFailed = true;
-	m_fetching.erase(groupId);
-	m_fetchedGroups.insert(groupId);
-	if (AllGroupsFetched())
-	{
-		ProcessPendingXmlPlayers();
-	}
+	FailXmlGroup(groupId);
 }
 
 void SteamGroupManager::OnApiResponse(int slot, uint64_t xuid, bool ok, const std::string &body)
@@ -294,54 +233,31 @@ void SteamGroupManager::OnApiResponse(int slot, uint64_t xuid, bool ok, const st
 	{
 		return;
 	}
-	const std::string name = it->second.name;
 	m_pendingApi.erase(it);
 
-	// "success":false is Steam saying it could not tell, not that the player is in no group.
-	size_t success = body.find("\"success\"");
-	success = success == std::string::npos ? success : body.find_first_not_of(": \t\r\n", success + 9);
-	const bool failed = success != std::string::npos && body.compare(success, 5, "false") == 0;
-
-	const bool answered = ok && !body.empty() && body.size() < kMaxBodySize && !failed;
-	const bool inGroup = answered && ParseApiResponse(xuid, body);
+	GroupAnswer answer = ok && body.size() < kMaxBodySize ? ParseApiResponse(body) : GroupAnswer::Unknown;
 	MMU_LOG_INFO("SteamGroup: API response for slot=%d xuid=%llu: %s (body_len=%u)\n", slot, (unsigned long long)xuid,
-				 inGroup    ? "IN GROUP"
-				 : answered ? "NOT IN GROUP"
-							: "NO ANSWER",
+				 answer == GroupAnswer::Member      ? "IN GROUP"
+				 : answer == GroupAnswer::NotMember ? "NOT IN GROUP"
+													: "NO ANSWER",
 				 (unsigned)body.size());
-	if (inGroup)
+	if (answer == GroupAnswer::Member)
 	{
 		m_apiMembers.insert(xuid);
-		AllowPlayer(slot, xuid);
 	}
-	else if (answered)
+	else if (answer == GroupAnswer::NotMember)
 	{
 		m_apiMembers.erase(xuid);
-		KickPlayer(slot, name, true);
 	}
-	else
+	else if (IsKnownMember(xuid))
 	{
-		DecideUnanswered(slot, xuid, name);
+		answer = GroupAnswer::Member;
 	}
-}
-
-void SteamGroupManager::DecideUnanswered(int slot, uint64_t xuid, const std::string &name)
-{
-	if (m_apiMembers.count(xuid))
-	{
-		AllowPlayer(slot, xuid);
-	}
-	else
-	{
-		// Only a reply Steam actually gave us is a real no.
-		KickPlayer(slot, name, false);
-	}
+	Answer(slot, xuid, answer);
 }
 
 void SteamGroupManager::ParseXmlBody(uint64_t groupId, int page, const std::string &body)
 {
-	auto &members = m_fetching[groupId];
-
 	// First page: read expected member count
 	if (page == 1)
 	{
@@ -356,13 +272,8 @@ void SteamGroupManager::ParseXmlBody(uint64_t groupId, int page, const std::stri
 	if (membersStart == std::string::npos || membersEnd == std::string::npos)
 	{
 		// Steam sends the block even for a page past the end, so its absence means the reply was not the member list.
-		m_fetchFailed = true;
-		m_fetching.erase(groupId);
-		m_fetchedGroups.insert(groupId);
-		if (AllGroupsFetched())
-		{
-			ProcessPendingXmlPlayers();
-		}
+		MMU_LOG_WARN("SteamGroup: the reply for group %llu p%d has no member list, check the group ID.\n", (unsigned long long)groupId, page);
+		FailXmlGroup(groupId);
 		return;
 	}
 
@@ -371,6 +282,7 @@ void SteamGroupManager::ParseXmlBody(uint64_t groupId, int page, const std::stri
 	static const size_t kOpenLen = 11;  // strlen("<steamID64>")
 	static const size_t kCloseLen = 12; // strlen("</steamID64>")
 
+	auto &members = m_fetching[groupId];
 	int count = 0;
 	const size_t sizeBefore = members.size();
 	size_t pos = membersStart;
@@ -407,176 +319,131 @@ void SteamGroupManager::ParseXmlBody(uint64_t groupId, int page, const std::stri
 	if (expected > 0 && static_cast<int>(members.size()) < expected && members.size() > sizeBefore)
 	{
 		StartXmlFetch(groupId, page + 1);
+		return;
 	}
-	else
+	MMU_LOG_INFO("SteamGroup: group %llu complete (%d members).\n", (unsigned long long)groupId, static_cast<int>(members.size()));
+	m_memberSets[groupId] = std::move(members);
+	FinishXmlGroup(groupId);
+}
+
+void SteamGroupManager::FailXmlGroup(uint64_t groupId)
+{
+	// Marked done so pending players aren't stuck forever, but flagged so the next joiner can retry the cycle.
+	m_fetchFailed = true;
+	auto partial = m_fetching.find(groupId);
+	if (partial != m_fetching.end())
 	{
-		m_fetchedGroups.insert(groupId);
-		MMU_LOG_INFO("SteamGroup: group %llu complete (%d members).\n", (unsigned long long)groupId, static_cast<int>(members.size()));
-		// `members` dangles from here on.
-		m_memberSets[groupId] = std::move(members);
-		m_fetching.erase(groupId);
-		if (AllGroupsFetched())
-		{
-			MMU_LOG_INFO("SteamGroup: all groups fetched.\n");
-			ProcessPendingXmlPlayers();
-		}
+		// No-op when there is an older list.
+		m_memberSets.try_emplace(groupId, std::move(partial->second));
+	}
+	FinishXmlGroup(groupId);
+}
+
+void SteamGroupManager::FinishXmlGroup(uint64_t groupId)
+{
+	m_fetching.erase(groupId);
+	m_fetchedGroups.insert(groupId);
+	if (!AllGroupsFetched())
+	{
+		return;
+	}
+	// Swapped out first, a kick runs ClientDisconnect synchronously, which erases from m_pendingXml.
+	std::unordered_map<int, PendingPlayer> pending;
+	pending.swap(m_pendingXml);
+	for (const auto &[slot, player] : pending)
+	{
+		Answer(slot, player.xuid, XmlAnswer(player.xuid));
 	}
 }
 
-bool SteamGroupManager::ParseApiResponse(uint64_t xuid, const std::string &body) const
+GroupAnswer SteamGroupManager::ParseApiResponse(const std::string &body) const
 {
-	// Response: {"response":{"success":true,"groups":[{"gid":"103582791..."},...]}}
-	// We just scan for "gid":"VALUE" patterns.
-	(void)xuid; // xuid not needed to identify the player here; groupIds are what matter
-
-	size_t pos = 0;
-	while (true)
+	// Response: {"response":{"success":true,"groups":[{"gid":"42850207"},...]}}
+	const nlohmann::json doc = nlohmann::json::parse(body, nullptr, false);
+	const nlohmann::json *response = mmu::json::Field(doc, "response");
+	// "success":false is Steam saying it could not tell, not that the player is in no group.
+	if (!response || !mmu::json::BoolField(*response, "success", false))
 	{
-		pos = body.find("\"gid\"", pos);
-		if (pos == std::string::npos)
-		{
-			break;
-		}
-		pos += 5; // skip past "gid"
-
-		// skip : " (possibly with whitespace)
-		while (pos < body.size() && (body[pos] == ':' || body[pos] == '"' || body[pos] == ' '))
-		{
-			++pos;
-		}
-
-		size_t end = pos;
-		while (end < body.size() && body[end] >= '0' && body[end] <= '9')
-		{
-			++end;
-		}
-
-		if (end > pos)
-		{
-			uint64_t gid = std::strtoull(body.c_str() + pos, nullptr, 10);
-
-			// The API returns short 32-bit clan IDs; promote to full group ID64
-			// using the same formula as whitelist_manager.cpp: 0x0170000000000000 | shortId
-			if (gid != 0 && (gid >> 32) == 0)
-			{
-				gid = 0x0170000000000000ULL | gid;
-			}
-
-			for (uint64_t wanted : m_effectiveGroupIds)
-			{
-				if (gid == wanted)
-				{
-					return true;
-				}
-			}
-		}
-		pos = end;
+		return GroupAnswer::Unknown;
 	}
-	return false;
+	const nlohmann::json *groups = mmu::json::Field(*response, "groups");
+	if (groups && groups->is_array())
+	{
+		for (const nlohmann::json &group : *groups)
+		{
+			const uint64_t gid = ParseGroupId(mmu::json::ScalarField(group, "gid"));
+			if (gid != 0 && std::find(m_effectiveGroupIds.begin(), m_effectiveGroupIds.end(), gid) != m_effectiveGroupIds.end())
+			{
+				return GroupAnswer::Member;
+			}
+		}
+	}
+	return GroupAnswer::NotMember;
 }
 
-bool SteamGroupManager::IsXuidInAnyGroup(uint64_t xuid) const
+bool SteamGroupManager::IsKnownMember(uint64_t xuid) const
 {
-	for (const auto &kv : m_memberSets)
-	{
-		if (kv.second.count(xuid))
-		{
-			return true;
-		}
-	}
-	return false;
+	return m_apiMembers.count(xuid)
+		   || std::any_of(m_memberSets.begin(), m_memberSets.end(), [xuid](const auto &group) { return group.second.count(xuid) > 0; });
 }
 
 bool SteamGroupManager::AllGroupsFetched() const
 {
-	if (m_effectiveGroupIds.empty())
-	{
-		return false;
-	}
-	for (uint64_t gid : m_effectiveGroupIds)
-	{
-		if (!m_fetchedGroups.count(gid))
-		{
-			return false;
-		}
-	}
-	return true;
+	return !m_effectiveGroupIds.empty()
+		   && std::all_of(m_effectiveGroupIds.begin(), m_effectiveGroupIds.end(), [this](uint64_t gid) { return m_fetchedGroups.count(gid) > 0; });
 }
 
-void SteamGroupManager::ProcessPendingXmlPlayers()
+GroupAnswer SteamGroupManager::XmlAnswer(uint64_t xuid) const
 {
-	// Swapped out first, a kick runs ClientDisconnect synchronously, which erases from m_pendingXml.
-	std::unordered_map<int, PendingPlayer> pending;
-	pending.swap(m_pendingXml);
-	for (const auto &[slot, pp] : pending)
+	if (IsKnownMember(xuid))
 	{
-		if (IsXuidInAnyGroup(pp.xuid))
-		{
-			AllowPlayer(slot, pp.xuid);
-		}
-		else
-		{
-			KickPlayer(slot, pp.name, !m_fetchFailed);
-		}
+		return GroupAnswer::Member;
+	}
+	return m_fetchFailed ? GroupAnswer::Unknown : GroupAnswer::NotMember;
+}
+
+void SteamGroupManager::Answer(int slot, uint64_t xuid, GroupAnswer answer)
+{
+	if (answer == GroupAnswer::Member)
+	{
+		MMU_LOG_INFO("SteamGroup: slot %d allowed via group membership.\n", slot);
+	}
+	if (m_onAnswer)
+	{
+		m_onAnswer(slot, xuid, answer);
 	}
 }
 
-void SteamGroupManager::AllowPlayer(int slot, uint64_t xuid)
-{
-	g_WLManager.AddToWhitelistCache(xuid);
-	MMU_LOG_INFO("SteamGroup: slot %d allowed via group membership.\n", slot);
-}
-
-void SteamGroupManager::KickPlayer(int slot, const std::string &name, bool cacheReject)
-{
-	g_ThisPlugin.RejectPlayer(slot, name.c_str(), cacheReject);
-}
-
-void SteamGroupManager::OnGameFrame()
+void SteamGroupManager::ExpirePending(std::unordered_map<int, PendingPlayer> &pending, bool obsolete)
 {
 	const auto now = std::chrono::steady_clock::now();
 	const auto timeout = std::chrono::duration<float>(m_cfg.timeout);
 
-	for (auto it = m_pendingXml.begin(); it != m_pendingXml.end();)
+	// Collected first, a kick erases from `pending`.
+	std::vector<std::pair<int, uint64_t>> expired;
+	for (const auto &[slot, player] : pending)
 	{
-		if (std::chrono::duration<float>(now - it->second.startTime) >= timeout)
+		if (obsolete || now - player.startTime >= timeout)
 		{
-			const int slot = it->first;
-			const PendingPlayer player = it->second;
-			it = m_pendingXml.erase(it);
-			MMU_LOG_WARN("SteamGroup: slot %d timed out waiting for XML data.\n", slot);
-			if (IsXuidInAnyGroup(player.xuid))
-			{
-				AllowPlayer(slot, player.xuid);
-			}
-			else
-			{
-				// No data means no verdict, so nothing to hold against the player on their next connect.
-				KickPlayer(slot, player.name, false);
-			}
-		}
-		else
-		{
-			++it;
+			expired.emplace_back(slot, player.xuid);
 		}
 	}
+	for (const auto &[slot, xuid] : expired)
+	{
+		pending.erase(slot);
+		if (!obsolete)
+		{
+			MMU_LOG_WARN("SteamGroup: slot %d timed out waiting for Steam.\n", slot);
+		}
+		Answer(slot, xuid, IsKnownMember(xuid) ? GroupAnswer::Member : GroupAnswer::Unknown);
+	}
+}
 
-	for (auto it = m_pendingApi.begin(); it != m_pendingApi.end();)
-	{
-		if (std::chrono::duration<float>(now - it->second.startTime) >= timeout)
-		{
-			const int slot = it->first;
-			const PendingPlayer player = it->second;
-			it = m_pendingApi.erase(it);
-			// The late HTTP response is dropped by OnApiResponse's pending lookup.
-			MMU_LOG_WARN("SteamGroup: slot %d API check timed out.\n", slot);
-			DecideUnanswered(slot, player.xuid, player.name);
-		}
-		else
-		{
-			++it;
-		}
-	}
+void SteamGroupManager::OnGameFrame()
+{
+	const bool none = m_effectiveGroupIds.empty();
+	ExpirePending(m_pendingXml, none || m_cfg.method != SteamGroupMethod::XML);
+	ExpirePending(m_pendingApi, none || m_cfg.method != SteamGroupMethod::API);
 }
 
 void SteamGroupManager::OnPlayerDisconnect(int slot)

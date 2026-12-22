@@ -1,36 +1,44 @@
 #include "common.h"
 #include "cs2whitelist.h"
+#include "config/convars.h"
 #include "whitelist/whitelist_manager.h"
-#include "steamgroup/steamgroup_manager.h"
 #include "db/wl_database.h"
 #include "utils/utils.h"
 #include "interfaces/cs2admin/ics2admin.h"
 #include "utils/command_args.h"
+#include "utils/log.h"
 
-#include <tier0/convar.h>
-
-// The one SteamID or IP a command takes, bare or as entry=, cs2kz's key=value style.
-// Empty after replying with what was wrong.
-// From ArgS(), since the engine tokenizer would cut a SteamID apart at its colons.
-static std::string EntryArg(int slot, const CCommand &args, const char *usage)
+// Replies with what was wrong. From ArgS(), since the engine tokenizer would cut a SteamID apart at its colons.
+static bool ReadArg(int slot, const CCommand &args, const char *key, std::string &value)
 {
 	mmu::Args parsed;
 	std::string what;
-	const mmu::ArgError error = mmu::ParseArgs(args.ArgS(), {{{"entry"}}, "entry"}, parsed, &what);
+	const mmu::ArgError error = mmu::ParseArgs(args.ArgS(), {{{key}}, key}, parsed, &what);
 	if (error == mmu::ArgError::UnknownKey)
 	{
 		ReplyToSlotT(slot, "Unknown key %s=.", what.c_str());
+		return false;
 	}
-	else if (error != mmu::ArgError::None)
+	if (error == mmu::ArgError::OpenQuote)
 	{
 		ReplyToSlotT(slot, "A quote is left open.");
+		return false;
 	}
-	else if (parsed.Has("entry"))
+	value = error == mmu::ArgError::None ? parsed.GetOr(key, "") : "";
+	return true;
+}
+
+// Bare or as entry=, cs2kz's key=value style.
+// Empty after replying with what was wrong.
+static std::string EntryArg(int slot, const CCommand &args, const char *usage)
+{
+	std::string entry;
+	if (!ReadArg(slot, args, "entry", entry) || entry.empty())
 	{
-		return *parsed.Get("entry");
+		ReplyPhrase(slot, usage);
+		return "";
 	}
-	ReplyToSlotT(slot, usage);
-	return "";
+	return entry;
 }
 
 CON_COMMAND_F(mm_whitelist_status, "Show whitelist status (enabled, entry count, file name).", FCVAR_GAMEDLL | FCVAR_RELEASE)
@@ -42,15 +50,19 @@ CON_COMMAND_F(mm_whitelist_status, "Show whitelist status (enabled, entry count,
 	}
 
 	ReplyToSlotT(slot, "enabled=%s | entries=%d | wl_cache=%d | bl_cache=%d | file=%s", cv_enable.Get() ? "yes" : "no", g_WLManager.GetEntryCount(),
-				 g_WLManager.GetWhitelistCacheCount(), g_WLManager.GetBlacklistCacheCount(), cv_filename.Get().Get());
+				 g_WLManager.GetWhitelistCacheCount(), g_WLManager.GetBlacklistCacheCount(), g_WLManager.GetFileName().c_str());
 }
 
 CON_COMMAND_F(mm_whitelist_version, "Print the plugin version.", FCVAR_GAMEDLL | FCVAR_RELEASE)
 {
+	if (context.GetPlayerSlot().Get() >= 0)
+	{
+		return;
+	}
 	MMU_LOG_INFO("Plugin version %s, interface %s.\n", PLUGIN_FULL_VERSION, CS2WHITELIST_INTERFACE);
 }
 
-CON_COMMAND_F(mm_whitelist_reload, "Reload core.cfg and the whitelist file from disk.", FCVAR_GAMEDLL | FCVAR_RELEASE)
+CON_COMMAND_F(mm_whitelist_reload, "Reload core.cfg, the whitelist file and the database's entries.", FCVAR_GAMEDLL | FCVAR_RELEASE)
 {
 	int slot = context.GetPlayerSlot().Get();
 	if (!HasAdminAccess(slot, "whitelist_reload", CS2ADMIN_FLAG_CONVARS))
@@ -58,44 +70,46 @@ CON_COMMAND_F(mm_whitelist_reload, "Reload core.cfg and the whitelist file from 
 		return;
 	}
 
-	const bool loaded = g_ThisPlugin.LoadConfigAndFile();
-	// Even a failed load drops the file's groups.
-	g_SteamGroupManager.FetchGroups();
-	if (loaded)
+	if (!g_ThisPlugin.LoadConfig())
 	{
-		if (g_WLDatabase.IsConnected())
-		{
-			const mmu::Player *caller = g_WLPlayers.Get(slot);
-			const uint64_t xuid = caller ? caller->steamid64 : 0;
-			g_WLManager.LoadDbEntries(
-				[slot, xuid](int count)
-				{
-					// The slot may have changed hands while the query ran.
-					const mmu::Player *p = g_WLPlayers.Get(slot);
-					if (slot >= 0 && (!p || p->steamid64 != xuid))
-					{
-						return;
-					}
-					if (count < 0)
-					{
-						ReplyToSlotT(slot, "Reloaded %d entries from disk.", g_WLManager.GetFileEntryCount());
-						return;
-					}
-					ReplyToSlotT(slot, "Reloaded %d entries from disk + %d from database.", g_WLManager.GetFileEntryCount(), count);
-				});
-		}
-		else
-		{
-			ReplyToSlotT(slot, "Reloaded %d entries from disk.", g_WLManager.GetFileEntryCount());
-		}
+		ReplyToSlotT(slot, "core.cfg could not be read, the current settings stay.");
 	}
-	else
+	const bool loaded = g_ThisPlugin.ReloadFile();
+	if (!loaded)
 	{
 		ReplyToSlotT(slot, "Failed to reload whitelist file (check server log).");
 	}
+	if (!g_WLDatabase.IsEnabled())
+	{
+		if (loaded)
+		{
+			ReplyToSlotT(slot, "Reloaded %d entries from disk.", g_WLManager.GetFileEntryCount());
+		}
+		return;
+	}
+
+	const mmu::Player *caller = g_WLPlayers.Get(slot);
+	const uint64_t xuid = caller ? caller->steamid64 : 0;
+	g_WLManager.LoadDbEntries(
+		[slot, xuid](int count)
+		{
+			// The slot may have changed hands while the query ran.
+			const mmu::Player *p = g_WLPlayers.Get(slot);
+			if (slot >= 0 && (!p || p->steamid64 != xuid))
+			{
+				return;
+			}
+			if (count < 0)
+			{
+				ReplyToSlotT(slot, "%d entries from disk, the database could not be read.", g_WLManager.GetFileEntryCount());
+				return;
+			}
+			ReplyToSlotT(slot, "%d entries from disk + %d from database.", g_WLManager.GetFileEntryCount(), count);
+		});
 }
 
-CON_COMMAND_F(mm_whitelist_list, "List all entries in the currently loaded whitelist.", FCVAR_GAMEDLL | FCVAR_RELEASE)
+CON_COMMAND_F(mm_whitelist_list, "List the entries of the currently loaded whitelist, 50 to a page. Usage: mm_whitelist_list [page]",
+			  FCVAR_GAMEDLL | FCVAR_RELEASE)
 {
 	int slot = context.GetPlayerSlot().Get();
 	if (!HasAdminAccess(slot, "whitelist_list", CS2ADMIN_FLAG_GENERIC))
@@ -103,12 +117,18 @@ CON_COMMAND_F(mm_whitelist_list, "List all entries in the currently loaded white
 		return;
 	}
 
-	g_WLManager.PrintList(slot);
+	std::string page;
+	if (ReadArg(slot, args, "page", page))
+	{
+		int number = 1;
+		mmu::ParseInt(page, number);
+		g_WLManager.PrintList(slot, number);
+	}
 }
 
 CON_COMMAND_F(mm_whitelist_add,
-			  "Add a SteamID (STEAM_0:X:Y or SteamID64) or IP address to the whitelist. "
-			  "Usage: mm_whitelist_add <steamid|ip>",
+			  "Add a SteamID (STEAM_0:X:Y or SteamID64), IP address or Steam group ID to the whitelist. "
+			  "Usage: mm_whitelist_add <steamid|ip|group>",
 			  FCVAR_GAMEDLL | FCVAR_RELEASE)
 {
 	int slot = context.GetPlayerSlot().Get();
@@ -117,7 +137,7 @@ CON_COMMAND_F(mm_whitelist_add,
 		return;
 	}
 
-	const std::string arg = EntryArg(slot, args, "Usage: mm_whitelist_add <steamid|ip>");
+	const std::string arg = EntryArg(slot, args, "Usage: mm_whitelist_add <steamid|ip|group>");
 	if (arg.empty())
 	{
 		return;
@@ -127,10 +147,10 @@ CON_COMMAND_F(mm_whitelist_add,
 	const char *problem = nullptr;
 	if (g_WLManager.AddEntry(entry, &problem))
 	{
-		ReplyToSlotT(slot, "Added '%s'. Saving file...", entry);
+		ReplyToSlotT(slot, "Added '%s'.", entry);
 		if (problem)
 		{
-			ReplyToSlotT(slot, problem);
+			ReplyPhrase(slot, problem);
 		}
 	}
 	else
@@ -140,8 +160,8 @@ CON_COMMAND_F(mm_whitelist_add,
 }
 
 CON_COMMAND_F(mm_whitelist_remove,
-			  "Remove a SteamID or IP address from the whitelist. "
-			  "Usage: mm_whitelist_remove <steamid|ip>",
+			  "Remove a SteamID, IP address or Steam group ID from the whitelist. "
+			  "Usage: mm_whitelist_remove <steamid|ip|group>",
 			  FCVAR_GAMEDLL | FCVAR_RELEASE)
 {
 	int slot = context.GetPlayerSlot().Get();
@@ -150,7 +170,7 @@ CON_COMMAND_F(mm_whitelist_remove,
 		return;
 	}
 
-	const std::string arg = EntryArg(slot, args, "Usage: mm_whitelist_remove <steamid|ip>");
+	const std::string arg = EntryArg(slot, args, "Usage: mm_whitelist_remove <steamid|ip|group>");
 	if (arg.empty())
 	{
 		return;
@@ -160,10 +180,10 @@ CON_COMMAND_F(mm_whitelist_remove,
 	const char *problem = nullptr;
 	if (g_WLManager.RemoveEntry(entry, &problem))
 	{
-		ReplyToSlotT(slot, "Removed '%s'. Saving file...", entry);
+		ReplyToSlotT(slot, "Removed '%s'.", entry);
 		if (problem)
 		{
-			ReplyToSlotT(slot, problem);
+			ReplyPhrase(slot, problem);
 		}
 	}
 	else
@@ -173,8 +193,8 @@ CON_COMMAND_F(mm_whitelist_remove,
 }
 
 CON_COMMAND_F(mm_whitelist_exist,
-			  "Check whether a SteamID or IP is in the currently loaded whitelist. "
-			  "Usage: mm_whitelist_exist <steamid|ip>",
+			  "Check whether a SteamID, IP or Steam group ID is in the currently loaded whitelist. "
+			  "Usage: mm_whitelist_exist <steamid|ip|group>",
 			  FCVAR_GAMEDLL | FCVAR_RELEASE)
 {
 	int slot = context.GetPlayerSlot().Get();
@@ -183,7 +203,7 @@ CON_COMMAND_F(mm_whitelist_exist,
 		return;
 	}
 
-	const std::string arg = EntryArg(slot, args, "Usage: mm_whitelist_exist <steamid|ip>");
+	const std::string arg = EntryArg(slot, args, "Usage: mm_whitelist_exist <steamid|ip|group>");
 	if (arg.empty())
 	{
 		return;

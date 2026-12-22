@@ -17,16 +17,18 @@ The server console always has full access.
 
 ## Commands
 
-| Console                    | Default flag | Description                                   |
-| -------------------------- | ------------ | --------------------------------------------- |
-| `mm_whitelist_status`      | `b` generic  | Show whitelist status (enabled, counts, file) |
-| `mm_whitelist_list`        | `b` generic  | List all loaded whitelist entries             |
-| `mm_whitelist_exist`       | `b` generic  | Check if a SteamID/IP is whitelisted          |
-| `mm_whitelist_add`         | `e` unban    | Add a SteamID/IP to the whitelist             |
-| `mm_whitelist_remove`      | `e` unban    | Remove a SteamID/IP from the whitelist        |
-| `mm_whitelist_reload`      | `h` convars  | Reload core.cfg and the whitelist file        |
-| `mm_whitelist_cache_clear` | `h` convars  | Clear the per-map whitelist/rejection cache   |
-| `mm_whitelist_version`     | console only | Print the plugin version                      |
+| Console                       | Default flag | Description                                                    |
+| ----------------------------- | ------------ | -------------------------------------------------------------- |
+| `mm_whitelist_status`         | `b` generic  | Show whitelist status (enabled, counts, file)                  |
+| `mm_whitelist_list [page]`    | `b` generic  | List the whitelist entries, 50 to a page                       |
+| `mm_whitelist_exist <entry>`  | `b` generic  | Check if a SteamID/IP/Steam group is whitelisted               |
+| `mm_whitelist_add <entry>`    | `e` unban    | Add a SteamID/IP/Steam group to the whitelist                  |
+| `mm_whitelist_remove <entry>` | `e` unban    | Remove a SteamID/IP/Steam group from the whitelist             |
+| `mm_whitelist_reload`         | `h` convars  | Reload core.cfg, the whitelist file and the database's entries |
+| `mm_whitelist_cache_clear`    | `h` convars  | Clear the per-map whitelist/rejection cache                    |
+| `mm_whitelist_version`        | console only | Print the plugin version                                       |
+
+`list`, `exist`, `add` and `remove` don't cover the Steam groups set in `core.cfg`.
 
 ## admin_overrides.cfg examples
 

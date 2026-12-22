@@ -1,14 +1,8 @@
 #ifndef _INCLUDE_WL_TRANSLATIONS_H_
 #define _INCLUDE_WL_TRANSLATIONS_H_
 
-#include "utils/translations.h"
-
 #include <string>
 
-// SourceMod-style phrase tables for the whitelist's console and kick text, resolved per client language.
-extern mmu::Translations g_WLTranslations;
-
-// Defined in cs2whitelist.cpp.
 // Reloads phrase tables. Call after (re)loading the plugin config.
 void WL_LoadTranslations();
 
