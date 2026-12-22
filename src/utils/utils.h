@@ -17,11 +17,10 @@ std::string NormalizeEntry(const char *input);
 // A Steam group's ID64, from that or the 32-bit clan ID. 0 for anything else.
 uint64_t ParseGroupId(const std::string &text);
 
-// Printf-style reply to a player slot or the server console (slot < 0).
+// Printf-style line to a player's console or the server console (slot < 0).
 WL_PRINTF_FORMAT void ReplyToSlot(int slot, const char *fmt, ...);
 
-// Translated reply. `phrase` is resolved to the slot's language, then formatted.
-// Output is prefixed with [WHITELIST] and newline-terminated.
+// Translated reply, to the player's console and chat. `phrase` is resolved to the slot's language, then formatted.
 WL_PRINTF_FORMAT void ReplyToSlotT(int slot, const char *phrase, ...);
 
 // For a non-literal phrase without arguments.

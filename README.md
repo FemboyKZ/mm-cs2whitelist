@@ -15,6 +15,7 @@ Restricts server access to a list of Steam Group members, SteamIDs and IP addres
 - (Optional) [sql_mm](https://github.com/zer0k-z/sql_mm) plugin.
   - (Optional) MySQL Database.
 - (Optional) [mm-cs2admin](https://github.com/FemboyKZ/mm-cs2admin) plugin.
+- (Optional) [mm-cs2menus](https://github.com/FemboyKZ/mm-cs2menus) plugin, for the `!whitelist` menu.
 
 ### Installation
 

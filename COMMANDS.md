@@ -1,6 +1,7 @@
 # cs2whitelist Commands
 
-All commands are console commands (server console or client console). There are no chat aliases.
+Every command can be typed in chat (`!cmd`, or `/cmd` to hide the message) or run from the console as `mm_cmd`.
+`wl` is short for `whitelist`: `!wl`, `!wl_add`.
 The server console always has full access.
 
 ## Permissions
@@ -17,16 +18,19 @@ The server console always has full access.
 
 ## Commands
 
-| Console                       | Default flag | Description                                                    |
-| ----------------------------- | ------------ | -------------------------------------------------------------- |
-| `mm_whitelist_status`         | `b` generic  | Show whitelist status (enabled, counts, file)                  |
-| `mm_whitelist_list [page]`    | `b` generic  | List the whitelist entries, 50 to a page                       |
-| `mm_whitelist_exist <entry>`  | `b` generic  | Check if a SteamID/IP/Steam group is whitelisted               |
-| `mm_whitelist_add <entry>`    | `e` unban    | Add a SteamID/IP/Steam group to the whitelist                  |
-| `mm_whitelist_remove <entry>` | `e` unban    | Remove a SteamID/IP/Steam group from the whitelist             |
-| `mm_whitelist_reload`         | `h` convars  | Reload core.cfg, the whitelist file and the database's entries |
-| `mm_whitelist_cache_clear`    | `h` convars  | Clear the per-map whitelist/rejection cache                    |
-| `mm_whitelist_version`        | console only | Print the plugin version                                       |
+| Chat                        | Console                    | Default flag | Description                                                                    |
+| --------------------------- | -------------------------- | ------------ | ------------------------------------------------------------------------------ |
+| `!whitelist`                | `mm_whitelist`             | `b` generic  | Open the menu. Shows the status without mm-cs2menus or from the server console |
+| `!whitelist_status`         | `mm_whitelist_status`      | `b` generic  | Show whitelist status (enabled, counts, file)                                  |
+| `!whitelist_list [page]`    | `mm_whitelist_list`        | `b` generic  | List the whitelist entries in the console, 50 to a page                        |
+| `!whitelist_exist <entry>`  | `mm_whitelist_exist`       | `b` generic  | Check if a SteamID/IP/Steam group is whitelisted                               |
+| `!whitelist_add [entry]`    | `mm_whitelist_add`         | `e` unban    | Add a SteamID/IP/Steam group to the whitelist                                  |
+| `!whitelist_remove [entry]` | `mm_whitelist_remove`      | `e` unban    | Remove a SteamID/IP/Steam group from the whitelist                             |
+| `!whitelist_reload`         | `mm_whitelist_reload`      | `h` convars  | Reload core.cfg, the whitelist file and the database's entries                 |
+| `!whitelist_cache_clear`    | `mm_whitelist_cache_clear` | `h` convars  | Clear the per-map whitelist/rejection cache                                    |
+| -                           | `mm_whitelist_version`     | console only | Print the plugin version                                                       |
+
+With mm-cs2menus, `!whitelist_add` without an entry lists the players turned away this map and those on the server, and `!whitelist_remove` lists the entries.
 
 `list`, `exist`, `add` and `remove` don't cover the Steam groups set in `core.cfg`.
 

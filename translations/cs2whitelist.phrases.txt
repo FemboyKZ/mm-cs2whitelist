@@ -1,4 +1,4 @@
-// Whitelist console and kick phrases. Section name is the phrase key used in code.
+// Whitelist reply, menu and kick phrases. Section name is the phrase key used in code.
 // To add a language, copy the "en" line and change the key, keeping the SAME format specifiers in the SAME order.
 
 "Phrases"
@@ -28,6 +28,10 @@
 	{
 		"en"	"A quote is left open."
 	}
+	"Usage: %s <steamid|ip|group>"
+	{
+		"en"	"Usage: %s <steamid|ip|group>"
+	}
 
 	// mm_whitelist_status and mm_whitelist_reload
 	"enabled=%s | entries=%d | wl_cache=%d | bl_cache=%d | file=%s"
@@ -56,9 +60,9 @@
 	}
 
 	// mm_whitelist_list
-	"%d entries, page %d of %d:"
+	"%d entries, page %d of %d, listed in the console:"
 	{
-		"en"	"%d entries, page %d of %d:"
+		"en"	"%d entries, page %d of %d, listed in the console:"
 	}
 
 	// mm_whitelist_add and mm_whitelist_remove
@@ -72,10 +76,6 @@
 	}
 
 	// mm_whitelist_add
-	"Usage: mm_whitelist_add <steamid|ip|group>"
-	{
-		"en"	"Usage: mm_whitelist_add <steamid|ip|group>"
-	}
 	"Added '%s'."
 	{
 		"en"	"Added '%s'."
@@ -90,10 +90,6 @@
 	}
 
 	// mm_whitelist_remove
-	"Usage: mm_whitelist_remove <steamid|ip|group>"
-	{
-		"en"	"Usage: mm_whitelist_remove <steamid|ip|group>"
-	}
 	"Removed '%s'."
 	{
 		"en"	"Removed '%s'."
@@ -104,10 +100,6 @@
 	}
 
 	// mm_whitelist_exist
-	"Usage: mm_whitelist_exist <steamid|ip|group>"
-	{
-		"en"	"Usage: mm_whitelist_exist <steamid|ip|group>"
-	}
 	"'%s' IS in the whitelist."
 	{
 		"en"	"'%s' IS in the whitelist."
@@ -121,5 +113,67 @@
 	"Cache cleared."
 	{
 		"en"	"Cache cleared."
+	}
+
+	// Menus
+	"Whitelist"
+	{
+		"en"	"Whitelist"
+	}
+	"Status"
+	{
+		"en"	"Status"
+	}
+	"Enabled"
+	{
+		"en"	"Enabled"
+	}
+	"Disabled"
+	{
+		"en"	"Disabled"
+	}
+	"Entries"
+	{
+		"en"	"Entries"
+	}
+	"Add a player"
+	{
+		"en"	"Add a player"
+	}
+	"Remove an entry"
+	{
+		"en"	"Remove an entry"
+	}
+	"Reload"
+	{
+		"en"	"Reload"
+	}
+	"Clear the cache"
+	{
+		"en"	"Clear the cache"
+	}
+	"Nobody to add"
+	{
+		"en"	"Nobody to add"
+	}
+	"Turned away this map"
+	{
+		"en"	"Turned away this map"
+	}
+	"On the server"
+	{
+		"en"	"On the server"
+	}
+	"The whitelist is empty"
+	{
+		"en"	"The whitelist is empty"
+	}
+	"Remove"
+	{
+		"en"	"Remove"
+	}
+	"Cancel"
+	{
+		"en"	"Cancel"
 	}
 }

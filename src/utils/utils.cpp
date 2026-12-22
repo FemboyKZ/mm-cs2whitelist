@@ -1,10 +1,11 @@
 #include "utils.h"
 #include "common.h"
+#include "config/config.h"
 #include "lang/translations.h"
+#include "game/print.h"
 #include "utils/steamid.h"
 #include "utils/str.h"
 
-#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 
@@ -53,40 +54,27 @@ uint64_t ParseGroupId(const std::string &text)
 	return (id >> 32) == kPublicClan && static_cast<uint32_t>(id) != 0 ? id : 0;
 }
 
-void ReplyToSlot(int slot, const char *fmt, ...)
+static mmu::ChatPrinter &Printer()
 {
-	char buf[512];
-	va_list args;
-	va_start(args, fmt);
-	vsnprintf(buf, sizeof(buf), fmt, args);
-	va_end(args);
-
-	if (slot < 0)
+	static mmu::ChatPrinter printer = []
 	{
-		META_CONPRINTF("%s", buf);
-	}
-	else if (g_pEngine)
-	{
-		g_pEngine->ClientPrintf(CPlayerSlot(slot), buf);
-	}
+		mmu::ChatPrinter p;
+		mmu::ChatPrinter::Setup s;
+		s.chatPrefix = &g_WLConfig.general.chatPrefix;
+		s.resetColorAfterPrefix = true;
+		s.conTag = "WHITELIST";
+		p.Configure(s);
+		return p;
+	}();
+	return printer;
 }
 
-void ReplyToSlotT(int slot, const char *phrase, ...)
-{
-	std::string fmt = WL_Translate(slot, phrase);
-
-	char buf[512];
-	va_list args;
-	va_start(args, phrase);
-	vsnprintf(buf, sizeof(buf), fmt.c_str(), args);
-	va_end(args);
-
-	ReplyToSlot(slot, "[WHITELIST] %s\n", buf);
-}
+MMU_PRINT_SLOT_FN(ReplyToSlot, Printer().ClientConsoleV(slot, fmt, args))
+MMU_PRINT_SLOT_FN(ReplyToSlotT, Printer().ReplyV(slot, WL_Translate(slot, fmt).c_str(), args))
 
 void ReplyPhrase(int slot, const char *phrase)
 {
-	ReplyToSlot(slot, "[WHITELIST] %s\n", WL_Translate(slot, phrase).c_str());
+	ReplyToSlotT(slot, "%s", WL_Translate(slot, phrase).c_str());
 }
 
 bool HasAdminAccess(int slot, const char *commandName, uint32_t defaultFlag)

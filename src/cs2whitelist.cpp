@@ -2,14 +2,18 @@
 
 #include "cs2whitelist.h"
 #include "admission/admission.h"
+#include "command/commands.h"
 #include "config/config.h"
 #include "config/convars.h"
 #include "db/wl_database.h"
 #include "lang/translations.h"
+#include "menu/menu.h"
 #include "steamgroup/steamgroup_manager.h"
 #include "whitelist/whitelist_manager.h"
 
 #include "game/cvarquery.h"
+#include "game/say.h"
+#include "utils/chat_command.h"
 #include "utils/http_client.h"
 #include "utils/log.h"
 
@@ -17,6 +21,7 @@
 #include <engine2/ivengineserver2.h>
 #include <engine2/igameeventsystem.h>
 #include <interfaces/interfaces.h>
+#include <tier0/icvar.h>
 #include <networksystem/inetworkmessages.h>
 
 CS2WhitelistPlugin g_ThisPlugin;
@@ -35,7 +40,8 @@ CS2WhitelistPlugin::CS2WhitelistPlugin()
 	: m_OnClientConnected(&IServerGameClients::OnClientConnected, this, &CS2WhitelistPlugin::Hook_OnClientConnected, nullptr),
 	  m_ClientPutInServer(&IServerGameClients::ClientPutInServer, this, nullptr, &CS2WhitelistPlugin::Hook_ClientPutInServer),
 	  m_ClientDisconnect(&IServerGameClients::ClientDisconnect, this, nullptr, &CS2WhitelistPlugin::Hook_ClientDisconnect),
-	  m_GameFrame(&IServerGameDLL::GameFrame, this, &CS2WhitelistPlugin::Hook_GameFrame, nullptr)
+	  m_GameFrame(&IServerGameDLL::GameFrame, this, &CS2WhitelistPlugin::Hook_GameFrame, nullptr),
+	  m_DispatchConCommand(&ICvar::DispatchConCommand, this, &CS2WhitelistPlugin::Hook_DispatchConCommand, nullptr)
 {
 }
 
@@ -75,6 +81,7 @@ bool CS2WhitelistPlugin::Load(PluginId id, ISmmAPI *ismm, char *error, size_t ma
 	m_ClientPutInServer.Add(g_pGameClients);
 	m_ClientDisconnect.Add(g_pGameClients);
 	m_GameFrame.Add(g_pServerGameDLL);
+	m_DispatchConCommand.Add(g_pICvar);
 
 	g_pCVar = g_pICvar;
 	META_CONVAR_REGISTER(FCVAR_RELEASE | FCVAR_GAMEDLL);
@@ -121,11 +128,13 @@ bool CS2WhitelistPlugin::Unload(char *error, size_t maxlen)
 	m_ClientPutInServer.Remove(g_pGameClients);
 	m_ClientDisconnect.Remove(g_pGameClients);
 	m_GameFrame.Remove(g_pServerGameDLL);
+	m_DispatchConCommand.Remove(g_pICvar);
 
 	// Drops pending callbacks pointing into this DLL.
 	mmu::cvarquery::Shutdown();
 
 	g_CS2Admin.Shutdown();
+	g_WLMenu.Shutdown();
 	g_WLAdmission.Shutdown();
 	g_SteamGroupManager.Shutdown();
 	g_WLDatabase.Shutdown();
@@ -146,6 +155,7 @@ void CS2WhitelistPlugin::OnPluginLoad(PluginId id)
 	{
 		MMU_LOG_INFO("mm-cs2admin interface acquired (late load).\n");
 	}
+	g_WLMenu.Refresh();
 	g_WLDatabase.Refresh();
 	// sql_mm loaded after AllPluginsLoaded.
 	if (m_bAllPluginsLoaded && !g_WLDatabase.IsEnabled() && WLDatabase::DriverLoaded())
@@ -156,6 +166,7 @@ void CS2WhitelistPlugin::OnPluginLoad(PluginId id)
 
 void CS2WhitelistPlugin::OnPluginUnload(PluginId id)
 {
+	g_WLMenu.Refresh();
 	g_WLDatabase.Refresh();
 	// Its code is already unmapped, so they are only forgotten.
 	g_WLAdmission.RemoveListenersOf(id);
@@ -178,6 +189,7 @@ void CS2WhitelistPlugin::AllPluginsLoaded()
 		MMU_LOG_INFO("mm-cs2admin not loaded. Admin commands restricted to server console.\n");
 	}
 
+	g_WLMenu.Refresh();
 	g_SteamGroupManager.FetchGroups(g_WLManager.GetFileGroupIds());
 
 	m_bAllPluginsLoaded = true;
@@ -278,6 +290,24 @@ KHook::Return<void> CS2WhitelistPlugin::Hook_GameFrame(IServerGameDLL *, bool si
 	g_WLDatabase.RunFrame(now);
 	g_WLAdmission.RunFrame(now);
 	return {KHook::Action::Ignore};
+}
+
+KHook::Return<void> CS2WhitelistPlugin::Hook_DispatchConCommand(ICvar *, ConCommandRef cmd, const CCommandContext &ctx, const CCommand &args)
+{
+	const int slot = mmu::SaySlot(cmd, ctx);
+	const mmu::Player *p = g_WLPlayers.Get(slot);
+	if (!p || !p->inGame)
+	{
+		return {KHook::Action::Ignore};
+	}
+
+	mmu::ChatCommand command;
+	if (!mmu::ParseChatCommand(mmu::StripSayQuotes(args.ArgS()), g_WLConfig.general.commandPrefix, g_WLConfig.general.silentCommandPrefix, command)
+		|| !WL_RunCommand(slot, command.name, command.argLine))
+	{
+		return {KHook::Action::Ignore};
+	}
+	return {command.silent ? KHook::Action::Supersede : KHook::Action::Ignore};
 }
 
 bool CS2WhitelistPlugin::IsPlayerWhitelisted(int slot) const

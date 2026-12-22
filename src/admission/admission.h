@@ -6,7 +6,8 @@
 #include "steamgroup/steamgroup_manager.h"
 
 #include <cstdint>
-#include <unordered_set>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 class WLAdmission
@@ -25,6 +26,15 @@ public:
 	// Without asking Steam or the listeners.
 	bool IsAllowed(int slot) const;
 
+	struct KickedPlayer
+	{
+		uint64_t steamid64;
+		std::string name;
+	};
+
+	// This map's, by name. Only SteamIDs Steam confirmed.
+	std::vector<KickedPlayer> GetKickedPlayers() const;
+
 	void AddListener(PluginId owner, ICS2WhitelistListener *listener);
 	void RemoveListener(ICS2WhitelistListener *listener);
 	void RemoveListenersOf(PluginId owner);
@@ -39,7 +49,7 @@ private:
 	// Listeners can still let the player in. cacheReject=false when only data is missing.
 	void Reject(int slot, bool cacheReject);
 	void Kick(int slot, const mmu::Player &player);
-	void LogKick(const mmu::Player &player);
+	void LogKick(const mmu::Player &player, bool first);
 
 	struct Listener
 	{
@@ -65,7 +75,13 @@ private:
 	// After a late load, how long checks wait for the database's entries: players listed only there would be kicked.
 	double m_lateHoldUntil = 0.0;
 
-	std::unordered_set<uint64_t> m_loggedThisMap;
+	struct Kicked
+	{
+		std::string name;
+		bool confirmed = false;
+	};
+
+	std::unordered_map<uint64_t, Kicked> m_kickedThisMap;
 };
 
 extern WLAdmission g_WLAdmission;

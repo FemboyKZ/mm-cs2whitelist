@@ -429,7 +429,7 @@ bool WLManager::IsEntryWhitelisted(const char *entry) const
 	return m_whitelist.count(NormalizeEntry(entry)) > 0;
 }
 
-void WLManager::PrintList(int slot, int page) const
+std::vector<std::string> WLManager::GetSortedEntries() const
 {
 	std::vector<std::string> lines(m_whitelist.begin(), m_whitelist.end());
 	for (uint64_t groupId : m_fileGroupIds)
@@ -437,11 +437,16 @@ void WLManager::PrintList(int slot, int page) const
 		lines.push_back("GROUP:" + std::to_string(groupId));
 	}
 	std::sort(lines.begin(), lines.end());
+	return lines;
+}
 
+void WLManager::PrintList(int slot, int page) const
+{
+	const std::vector<std::string> lines = GetSortedEntries();
 	const int count = static_cast<int>(lines.size());
 	const int pages = std::max(1, (count + kListPageSize - 1) / kListPageSize);
 	page = std::clamp(page, 1, pages);
-	ReplyToSlotT(slot, "%d entries, page %d of %d:", count, page, pages);
+	ReplyToSlotT(slot, "%d entries, page %d of %d, listed in the console:", count, page, pages);
 	for (int i = (page - 1) * kListPageSize; i < std::min(count, page * kListPageSize); i++)
 	{
 		ReplyToSlot(slot, "  %s\n", lines[i].c_str());

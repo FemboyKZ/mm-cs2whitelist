@@ -10,7 +10,7 @@ static mmu::Translations g_WLTranslations;
 
 void WL_LoadTranslations()
 {
-	// Phrases render in consoles and on the disconnect screen, never in chat.
+	// Phrases also render in consoles, menus and on the disconnect screen.
 	g_WLTranslations.SetResolveColorTags(false);
 	g_WLTranslations.Load(g_SMAPI->GetBaseDir(), "cs2whitelist");
 	g_WLTranslations.SetDefaultLanguage(g_WLConfig.general.defaultLanguage);

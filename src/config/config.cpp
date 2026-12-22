@@ -4,6 +4,7 @@
 #include <string>
 #include <utility>
 
+#include "utils/chat_colors.h"
 #include "utils/str.h"
 #include "utils/kv_parser.h"
 #include "utils/log.h"
@@ -65,6 +66,10 @@ static void OnKV(const std::string &section, const std::string &key, const std::
 		else if (k == "immunity")
 		{
 			mmu::config::ApplyBoolValue(key, value, cfg->general.immunity);
+		}
+		else if (k == "chatprefix")
+		{
+			cfg->general.chatPrefix = mmu::ResolveColorTags(value);
 		}
 		else if (k == "filename")
 		{

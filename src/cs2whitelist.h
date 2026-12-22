@@ -5,6 +5,8 @@
 #include "version_gen.h"
 #include "interfaces/cs2whitelist/ics2whitelist.h"
 
+#include <tier0/convar.h>
+
 class CS2WhitelistPlugin : public ISmmPlugin, public IMetamodListener, public ICS2Whitelist
 {
 public:
@@ -74,6 +76,7 @@ public:
 	KHook::Return<void> Hook_ClientDisconnect(IServerGameClients *, CPlayerSlot slot, ENetworkDisconnectionReason reason, const char *pszName,
 											  uint64 xuid, const char *pszNetworkID);
 	KHook::Return<void> Hook_GameFrame(IServerGameDLL *, bool simulating, bool bFirstTick, bool bLastTick);
+	KHook::Return<void> Hook_DispatchConCommand(ICvar *, ConCommandRef cmd, const CCommandContext &ctx, const CCommand &args);
 
 public:
 	bool IsPlayerWhitelisted(int slot) const override;
@@ -107,6 +110,7 @@ private:
 	KHook::Virtual<IServerGameClients, void, CPlayerSlot, char const *, ClientPutInServerType_t, uint64> m_ClientPutInServer;
 	KHook::Virtual<IServerGameClients, void, CPlayerSlot, ENetworkDisconnectionReason, const char *, uint64, const char *> m_ClientDisconnect;
 	KHook::Virtual<IServerGameDLL, void, bool, bool, bool> m_GameFrame;
+	KHook::Virtual<ICvar, void, ConCommandRef, const CCommandContext &, const CCommand &> m_DispatchConCommand;
 };
 
 extern CS2WhitelistPlugin g_ThisPlugin;

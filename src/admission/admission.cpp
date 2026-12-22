@@ -29,7 +29,7 @@ void WLAdmission::OnLateLoad()
 
 void WLAdmission::OnLevelInit()
 {
-	m_loggedThisMap.clear();
+	m_kickedThisMap.clear();
 }
 
 void WLAdmission::Shutdown()
@@ -232,27 +232,39 @@ void WLAdmission::Reject(int slot, bool cacheReject)
 
 void WLAdmission::Kick(int slot, const mmu::Player &player)
 {
-	LogKick(player);
+	const auto [kicked, first] = m_kickedThisMap.try_emplace(player.steamid64);
+	kicked->second.name = player.name;
+	kicked->second.confirmed |= player.authenticated;
+	LogKick(player, first);
 
 	const std::string msg = WL_Translate(slot, "You are not whitelisted on this server.");
 	ReplyToSlot(slot, "[WHITELIST] %s\n", msg.c_str());
 	g_pEngine->DisconnectClient(CPlayerSlot(slot), NETWORK_DISCONNECT_KICKED, msg.c_str());
 }
 
-void WLAdmission::LogKick(const mmu::Player &player)
+void WLAdmission::LogKick(const mmu::Player &player, bool first)
 {
 	const int mode = cv_log.Get();
-	if (mode == 0)
-	{
-		return;
-	}
-	const bool first = m_loggedThisMap.insert(player.steamid64).second;
-	if (mode == 2 && !first)
+	if (mode == 0 || (mode == 2 && !first))
 	{
 		return;
 	}
 	MMU_LOG_INFO("Kick: \"%s\" xuid=%llu authid=%s%s ip=%s\n", player.name.c_str(), static_cast<unsigned long long>(player.steamid64),
 				 SteamID64ToAuthId(player.steamid64).c_str(), player.authenticated ? "" : " (unconfirmed by Steam)", player.ip.c_str());
+}
+
+std::vector<WLAdmission::KickedPlayer> WLAdmission::GetKickedPlayers() const
+{
+	std::vector<KickedPlayer> players;
+	for (const auto &[steamid64, kicked] : m_kickedThisMap)
+	{
+		if (kicked.confirmed)
+		{
+			players.push_back({steamid64, kicked.name});
+		}
+	}
+	std::sort(players.begin(), players.end(), [](const KickedPlayer &a, const KickedPlayer &b) { return a.name < b.name; });
+	return players;
 }
 
 void WLAdmission::AddListener(PluginId owner, ICS2WhitelistListener *listener)

@@ -37,7 +37,10 @@ public:
 		return m_path.substr(m_path.find_last_of('/') + 1);
 	}
 
-	// `page` counts from 1.
+	// The file's Steam groups too, as GROUP:<id>.
+	std::vector<std::string> GetSortedEntries() const;
+
+	// To the slot's console. `page` counts from 1.
 	void PrintList(int slot, int page) const;
 
 	// Blacklist cache: tracks xuids rejected this map to skip checking repeatedly on reconnects.

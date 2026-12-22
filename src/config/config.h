@@ -9,10 +9,17 @@
 
 struct GeneralCfg : mmu::config::GeneralBlock
 {
+	std::string chatPrefix = "\x07[Whitelist]\x01 "; // red "[Whitelist]" + default
 	bool enabled = true;
 	bool immunity = true;
 	std::string filename = "whitelist.txt";
 	int logRejects = 0; // 0=off  1=always  2=once per player per map
+
+	// Each prefix is a set of trigger characters. The one usage texts name.
+	char HintPrefix() const
+	{
+		return !commandPrefix.empty() ? commandPrefix[0] : !silentCommandPrefix.empty() ? silentCommandPrefix[0] : '!';
+	}
 };
 
 enum class SteamGroupMethod
